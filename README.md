@@ -5,7 +5,6 @@
     width="100%"
   />
 
-  <h1>Zentra</h1>
   <p>
     <strong>A lightweight, native window-zoning utility for Windows.</strong>
   </p>
