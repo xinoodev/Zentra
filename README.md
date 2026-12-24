@@ -1,61 +1,59 @@
 # Zentra
 
-Zentra is a lightweight, native Windows window-zoning utility written in Rust.
+A lightweight, native Windows window-zoning utility written in Rust.
 
-## Goals
+## Architecture
 
-- Native Win32 implementation; no Electron, Chromium, WebView2 or embedded browser.
-- Event-driven window management instead of continuous polling.
-- Custom layouts and fast window snapping.
-- Multi-monitor and DPI-aware behavior.
-- Small release binary and low idle resource usage.
+Zentra is split into two executables:
 
-## Current status
+- `zentra.exe`: background window manager. It does not link GPUI and uses Win32 APIs.
+- `zentra-ui.exe`: settings and layout editor built with GPUI. It is started only when the user opens the UI.
 
-**Foundation / early development.** This repository establishes the project structure,
-configuration model, geometry engine and Windows platform boundary. It is not yet a
-complete FancyZones replacement.
+This split prevents the UI framework and renderer from increasing the resident footprint of the background process.
 
-## Build
+## Current implementation
 
-On Windows with the Rust MSVC toolchain:
+- Normalized zone geometry with negative-monitor-coordinate support.
+- Pure layout engine with two-column and focus-plus-stack presets.
+- Win32 monitor enumeration, including monitor work areas.
+- Win32 top-level window enumeration and title/bounds metadata.
+- Native window repositioning via `SetWindowPos` without activation or Z-order changes.
+- Initial GPUI settings-window shell with a layout preview.
+
+The drag-to-zone overlay, event hooks, tray integration, interactive editor and persistence wiring are still pending. The UI preview is currently presentational, not a finished editor.
+
+## Build on Windows 10+
+
+Install the latest stable Rust MSVC toolchain and Windows build tools.
+
+Background process (does not include GPUI):
 
 ```powershell
-rustup default stable-x86_64-pc-windows-msvc
-cargo build
-cargo run
+cargo build --release --bin zentra
 ```
 
-For an optimized build:
+Settings UI (GPUI):
 
 ```powershell
-cargo build --release
+cargo build --release --features ui --bin zentra-ui
 ```
 
-The Windows-specific implementation is behind `cfg(windows)`. A non-Windows build
-only reports that Zentra currently targets Windows.
+Run the UI during development:
 
-## Initial milestone
+```powershell
+cargo run --features ui --bin zentra-ui
+```
 
-1. Define and validate layouts.
-2. Enumerate top-level windows and monitors.
-3. Implement native snapping with `SetWindowPos`.
-4. Add drag-to-zone overlays.
-5. Add a native layout editor and tray integration.
-
-## Configuration
-
-Zentra stores user configuration in a TOML file. The initial schema is documented
-in `config.example.toml`.
+GPUI is pre-1.0 and may introduce breaking changes. Zentra currently targets the published `gpui` and `gpui_platform` 0.3 line. See the [GPUI crate documentation](https://docs.rs/gpui/latest/gpui/) and [official examples](https://github.com/zed-industries/zed/tree/main/crates/gpui/examples).
 
 ## Performance policy
 
-- No permanent polling loop.
-- No browser runtime or embedded web UI.
-- Create overlays only while a layout interaction is active.
-- Keep layout calculations independent of Win32 calls.
-- Measure idle CPU/RAM on real Windows 10 systems before making performance claims.
+- No periodic polling loop for window discovery.
+- The background executable does not initialize GPUI.
+- UI is a separate process and can be closed independently.
+- Overlay windows should only exist during an active drag operation.
+- Resource targets must be measured on Windows 10; no unmeasured RAM/CPU figures are claimed.
 
 ## License
 
-MIT. See `LICENSE`.
+MIT. GPUI is licensed separately under Apache-2.0.
