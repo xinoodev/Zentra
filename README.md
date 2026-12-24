@@ -22,8 +22,6 @@
 
 ---
 
-A lightweight, native Windows window-zoning utility written in Rust.
-
 ## Architecture
 
 Zentra is split into two executables:
