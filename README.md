@@ -1,4 +1,27 @@
-# Zentra
+<div align="center">
+  <img
+    src="https://res.cloudinary.com/dg7ngopcp/image/upload/v1798074084/banner_mqgm9x.png"
+    alt="Zentra Banner"
+    width="100%"
+  />
+
+  <h1>Zentra</h1>
+  <p>
+    <strong>A lightweight, native window-zoning utility for Windows.</strong>
+  </p>
+
+  ![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust)
+  ![Windows](https://img.shields.io/badge/Platform-Windows%2010%2B-0078D4?logo=windows)
+  ![GPUI](https://img.shields.io/badge/UI-GPUI-blue)
+  ![License](https://img.shields.io/badge/License-MIT-green)
+
+  <p>
+    Custom window layouts, native Windows integration,
+    and minimal background resource usage.
+  </p>
+</div>
+
+---
 
 A lightweight, native Windows window-zoning utility written in Rust.
 
