@@ -20,8 +20,6 @@
   </p>
 </div>
 
----
-
 ## Architecture
 
 Zentra is split into two executables:
