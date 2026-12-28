@@ -1,11 +1,4 @@
-mod app;
-mod config;
-mod error;
-mod geometry;
-mod platform;
-mod zones;
-
-use crate::error::ZentraResult;
+use zentra::error::ZentraResult;
 
 fn main() {
     if let Err(error) = run() {
@@ -17,7 +10,7 @@ fn main() {
 fn run() -> ZentraResult<()> {
     #[cfg(windows)]
     {
-        app::run()
+        zentra::app::run()
     }
 
     #[cfg(not(windows))]

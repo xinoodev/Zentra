@@ -18,6 +18,9 @@ The project uses Rust and Win32 for system integration. The GPUI interface is bu
 
 ## Architecture
 
+The reusable core is exposed as the `zentra` Rust library (`src/lib.rs`). The `zentra` executable is a thin process entry point that delegates to this library. The optional `zentra-ui` executable remains a separate target and only includes GPUI when the `ui` feature is enabled.
+
+
 | Process | Responsibility | UI dependency |
 | --- | --- | --- |
 | `zentra.exe` | Background window manager and native window/event handling | None |
@@ -25,15 +28,19 @@ The project uses Rust and Win32 for system integration. The GPUI interface is bu
 
 Keeping the UI in a separate process prevents the UI framework and renderer from increasing the resident footprint of the background manager.
 
-## Latest patch — v0.2.2
+## Latest patch — v0.2.3
 
-This patch fixes Windows and GPUI API compatibility issues found while building v0.2.1:
+This patch restructures the project as a reusable Rust library plus the background executable. The core modules are now exported from `src/lib.rs`, so configuration, geometry, layout, interaction, and Win32 platform APIs are compiled as library APIs instead of unused private modules inside the binary. The background executable now calls the library entry point.
+
+It also removes the redundant hard-coded default in `Settings::default` by using the same `default_true` function as the deserializer.
+
+The previous v0.2.2 Windows and GPUI API compatibility fixes are retained:
 
 - Uses the documented Win32 primary-monitor flag value locally instead of importing a constant that is not exported by the selected `windows` crate module.
 - Handles the `Result<HWND, Error>` returned by `GetWindow` before checking the owner handle.
 - Keeps the GPUI `open_window` task alive and logs asynchronous errors with `TaskExt::detach_and_log_err`.
 
-These are build/API compatibility fixes; they do not add the native drag hooks, overlay, or snapping workflow.
+This is a code-organization and warning-cleanup patch. It does not add the native drag hooks, overlay, or snapping workflow.
 
 ## Current implementation
 

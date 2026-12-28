@@ -20,7 +20,7 @@ impl Default for Settings {
         Self {
             schema_version: 1,
             start_with_windows: false,
-            show_zone_overlay: true,
+            show_zone_overlay: default_true(),
             layouts: Vec::new(),
         }
     }
