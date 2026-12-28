@@ -1,7 +1,13 @@
-# Zentra configuration (initial schema)
+# Zentra user configuration schema
 schema_version = 1
 start_with_windows = false
 show_zone_overlay = true
+overlay_opacity = 82
+active_layout = "columns-2"
+
+[gesture]
+modifier = "shift"
+mouse_button = "left"
 
 [[layouts]]
 id = "columns-2"

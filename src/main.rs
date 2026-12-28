@@ -1,4 +1,4 @@
-use zentra::error::ZentraResult;
+use zentra::{config::Settings, error::ZentraResult};
 
 fn main() {
     if let Err(error) = run() {
@@ -10,11 +10,16 @@ fn main() {
 fn run() -> ZentraResult<()> {
     #[cfg(windows)]
     {
-        zentra::app::run()
+        let settings = Settings::load()?;
+        let config_path = Settings::path()?.display().to_string();
+        zentra::input::windows::start(settings.clone());
+        zentra::ui::windows_ui::run(settings, config_path);
+        Ok(())
     }
 
     #[cfg(not(windows))]
     {
+        let _ = Settings::default();
         println!("Zentra currently targets Windows 10 and later.");
         Ok(())
     }

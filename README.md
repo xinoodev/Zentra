@@ -12,97 +12,54 @@
 
 ## Overview
 
-Zentra is an early-stage native window-zoning utility for Windows, designed around a small background process and an optional settings interface. Its goal is to provide a lightweight alternative to the window-layout workflow popularized by FancyZones.
+Zentra is an early-stage native window-zoning utility for Windows. It is designed around an explicit keyboard-modifier + mouse-button gesture rather than automatically reacting to every native window move. The initial gesture is **Shift + left mouse button**: hold the gesture while moving a window, then release the mouse button to snap it to the zone under the pointer.
 
-The project uses Rust and Win32 for system integration. The GPUI interface is built as a separate executable and is not part of the background process.
+The project uses Rust, Win32 and GPUI. The application is packaged as **one process and one executable**: the GPUI settings window and the native input engine are started by `zentra.exe`.
 
 ## Architecture
 
-The reusable core is exposed as the `zentra` Rust library (`src/lib.rs`). The `zentra` executable is a thin process entry point that delegates to this library. The optional `zentra-ui` executable remains a separate target and only includes GPUI when the `ui` feature is enabled.
+| Module | Responsibility |
+| --- | --- |
+| `src/main.rs` | Single executable entry point and application startup |
+| `src/ui/` | GPUI settings-window shell |
+| `src/input/` | Global low-level mouse hook and gesture state |
+| `src/overlay/` | Reserved boundary for the native transparent zone overlay |
+| `src/config/` | Serializable settings, validation and user configuration persistence |
+| `src/zones/` | Platform-independent layouts, hit-testing and drag-session state |
+| `src/platform/windows/` | Win32 monitor discovery, window positioning and snapping |
 
-
-| Process | Responsibility | UI dependency |
-| --- | --- | --- |
-| `zentra.exe` | Background window manager and native window/event handling | None |
-| `zentra-ui.exe` | Settings and, eventually, the interactive layout editor | GPUI |
-
-Keeping the UI in a separate process prevents the UI framework and renderer from increasing the resident footprint of the background manager.
-
-## Latest patch — v0.2.3
-
-This patch restructures the project as a reusable Rust library plus the background executable. The core modules are now exported from `src/lib.rs`, so configuration, geometry, layout, interaction, and Win32 platform APIs are compiled as library APIs instead of unused private modules inside the binary. The background executable now calls the library entry point.
-
-It also removes the redundant hard-coded default in `Settings::default` by using the same `default_true` function as the deserializer.
-
-The previous v0.2.2 Windows and GPUI API compatibility fixes are retained:
-
-- Uses the documented Win32 primary-monitor flag value locally instead of importing a constant that is not exported by the selected `windows` crate module.
-- Handles the `Result<HWND, Error>` returned by `GetWindow` before checking the owner handle.
-- Keeps the GPUI `open_window` task alive and logs asynchronous errors with `TaskExt::detach_and_log_err`.
-
-This is a code-organization and warning-cleanup patch. It does not add the native drag hooks, overlay, or snapping workflow.
+The GPUI application owns the visible settings window. The low-level mouse hook runs on a dedicated thread with its own message loop; it does not create a second UI event loop on the GPUI thread.
 
 ## Current implementation
 
-- Normalized zone geometry relative to a monitor work area.
-- Layout presets for two-column and focus-plus-stack arrangements.
-- Pure zone hit-testing with deterministic handling of shared zone boundaries.
-- Platform-independent drag-session state and final-zone selection.
-- Initial GPUI settings-window shell with a presentational layout preview.
-- Native background message-loop entry point.
+- One `zentra.exe` target; GPUI is no longer behind an optional feature or separate binary.
+- Persistent TOML settings under the current user's configuration directory (`Zentra/config.toml`).
+- Configurable gesture schema for Shift, Ctrl, Alt, Ctrl+Shift, Alt+Shift, Ctrl+Alt or Win, combined with left, right or middle mouse button.
+- Default gesture: Shift + left mouse button.
+- Global `WH_MOUSE_LL` hook for gesture activation, pointer movement and release.
+- Window movement is handled by Zentra while the configured gesture is active; the initiating click is consumed so it is not also delivered as an ordinary click to the target application.
+- Zone hit-testing, monitor work-area selection, and snapping on gesture release.
+- GPUI window showing the current gesture, active layout and settings-file path.
+- Unit tests for geometry, layout interaction and settings serialization.
 
-The following system integration is **not implemented yet**: Win32 move/size event hooks, monitor discovery, transparent overlay windows, live zone highlighting, final window snapping, multi-monitor drag coordination, and persistent layout editing. The current GPUI preview is not an interactive editor.
+## Not implemented yet
 
-## Next development milestone
+This release is version **0.3.0**, marking the single-executable integration and initial gesture-driven window-zoning workflow. Some planned user-facing functionality and validation are still in progress. The following work remains:
 
-The next milestone connects the tested interaction layer to Win32:
+- Native transparent overlay rendering and live visual highlighting. The current build performs zone hit-testing without drawing the overlay.
+- Interactive GPUI controls for changing and saving the gesture, overlay opacity and active layout. The settings schema and persistence layer are in place, but the current GPUI window is informational.
+- Startup-with-Windows registration, tray integration and a polished background/minimize lifecycle.
+- Full DPI-awareness validation, multi-monitor edge-case testing, elevated-window behavior and broad application compatibility testing.
+- Windows build and runtime verification on a machine with the MSVC toolchain and Windows SDK.
 
-1. Detect native window move/size start, movement, and completion events.
-2. Discover monitor work areas and choose the monitor under the pointer.
-3. Display a click-through transparent overlay only while a window is being moved.
-4. Highlight the zone currently under the pointer.
-5. Snap the dragged window to the selected zone when the move operation ends.
-6. Coordinate the behavior across multiple monitors.
+## Build and run
 
-The interactive GPUI layout editor will follow after the native drag-to-zone workflow is stable.
-
-## Build
-
-Builds must be performed on Windows 10 or later with the stable Rust MSVC toolchain and the Visual Studio C++ build tools / Windows SDK installed.
-
-Build the background process without GPUI:
+Build on Windows 10 or later with the stable Rust MSVC toolchain, Visual Studio C++ build tools and Windows SDK installed.
 
 ```powershell
 cargo build --release --bin zentra
+cargo run --release --bin zentra
 ```
-
-Build the optional settings UI:
-
-```powershell
-cargo build --release --features ui --bin zentra-ui
-```
-
-Run the UI during development:
-
-```powershell
-cargo run --features ui --bin zentra-ui
-```
-
-GPUI is pre-1.0 and may introduce breaking API changes. Zentra currently targets the published `gpui` and `gpui_platform` 0.3 line. See the [GPUI crate documentation](https://docs.rs/gpui/latest/gpui/) and [official examples](https://github.com/zed-industries/zed/tree/main/crates/gpui/examples).
-
-## Configuration
-
-`config.example.toml` contains the initial configuration schema. Zone coordinates are normalized to the monitor work area, where `(0, 0)` is the top-left corner and `(1, 1)` is the bottom-right corner.
-
-## Performance principles
-
-- Keep `zentra.exe` independent from GPUI and its rendering stack.
-- Prefer event-driven Win32 notifications over periodic polling.
-- Create overlay windows only for the duration of an active drag operation.
-- Keep geometry and hit-testing independent from the platform layer so they can be tested without creating native windows.
-- Measure CPU and memory usage for `zentra.exe` and `zentra-ui.exe` separately on Windows. No RAM or CPU targets are claimed until they have been measured on representative hardware.
-
-## Testing
 
 Run the platform-independent test suite with:
 
@@ -110,11 +67,35 @@ Run the platform-independent test suite with:
 cargo test
 ```
 
-The interaction and geometry tests do not require a live Windows desktop. Native event hooks, overlays, snapping, and multi-monitor behavior will also require manual testing on Windows 10+.
+GPUI is pre-1.0 and may introduce breaking API changes. Zentra currently targets the published `gpui` and `gpui_platform` 0.3 line. See the [GPUI crate documentation](https://docs.rs/gpui/latest/gpui/) and [official examples](https://github.com/zed-industries/zed/tree/main/crates/gpui/examples).
+
+## Configuration
+
+On Windows, the application creates its settings file on first launch in the user's configuration directory, under `Zentra/config.toml`. `config.example.toml` documents the current schema.
+
+The gesture is represented by a modifier and mouse button. Layout coordinates are normalized to the monitor work area, where `(0, 0)` is the top-left corner and `(1, 1)` is the bottom-right corner. The overlay opacity setting is stored for the upcoming overlay implementation.
+
+## Performance principles
+
+- Keep geometry, layout validation and hit-testing independent from Win32.
+- Use event-driven input hooks instead of a continuous polling loop.
+- Keep the native input hook on a dedicated message-loop thread.
+- Only move a window while the configured gesture is held.
+- Measure CPU and memory on Windows before publishing performance claims; no RAM or CPU targets are claimed yet.
+
+## Testing
+
+Run:
+
+```powershell
+cargo test
+```
+
+The geometry, layout and configuration tests are platform-independent. The low-level hook, native window movement and snapping require manual testing on Windows 10+.
 
 ## Contributing
 
-Contributions should preserve the separation between the background process and the optional UI. Keep code comments in English and update this README whenever project functionality, architecture, build instructions, or configuration changes.
+Keep code comments in English. Update this README whenever project functionality, architecture, build instructions or configuration changes. Do not describe planned overlay or editor functionality as implemented until it has been built and verified.
 
 ## License
 
