@@ -44,7 +44,9 @@ The GPUI application owns the visible settings window. The low-level mouse hook 
 
 ## Not implemented yet
 
-This release is version **0.3.0**, marking the single-executable integration and initial gesture-driven window-zoning workflow. Some planned user-facing functionality and validation are still in progress. The following work remains:
+This release is version **0.3.2** and includes a Rust type-inference fix in the GPUI configuration UI (`SharedString` is now explicit for the gesture label).
+
+, marking the single-executable integration and initial gesture-driven window-zoning workflow. Some planned user-facing functionality and validation are still in progress. The following work remains:
 
 - Native transparent overlay rendering and live visual highlighting. The current build performs zone hit-testing without drawing the overlay.
 - Interactive GPUI controls for changing and saving the gesture, overlay opacity and active layout. The settings schema and persistence layer are in place, but the current GPUI window is informational.
