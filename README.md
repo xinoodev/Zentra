@@ -25,6 +25,16 @@ The project uses Rust and Win32 for system integration. The GPUI interface is bu
 
 Keeping the UI in a separate process prevents the UI framework and renderer from increasing the resident footprint of the background manager.
 
+## Latest patch — v0.2.2
+
+This patch fixes Windows and GPUI API compatibility issues found while building v0.2.1:
+
+- Uses the documented Win32 primary-monitor flag value locally instead of importing a constant that is not exported by the selected `windows` crate module.
+- Handles the `Result<HWND, Error>` returned by `GetWindow` before checking the owner handle.
+- Keeps the GPUI `open_window` task alive and logs asynchronous errors with `TaskExt::detach_and_log_err`.
+
+These are build/API compatibility fixes; they do not add the native drag hooks, overlay, or snapping workflow.
+
 ## Current implementation
 
 - Normalized zone geometry relative to a monitor work area.

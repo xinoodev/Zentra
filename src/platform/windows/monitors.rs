@@ -2,8 +2,10 @@ use crate::geometry::Rect;
 use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
-    MONITORINFOF_PRIMARY,
 };
+
+// MONITORINFOF_PRIMARY is defined by Win32 as 0x00000001.
+const MONITORINFOF_PRIMARY: u32 = 1;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Monitor {

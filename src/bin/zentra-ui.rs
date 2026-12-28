@@ -5,7 +5,7 @@
 
 use gpui::{
     App, Bounds, Context, Render, SharedString, Window, WindowBounds, WindowOptions,
-    div, prelude::*, px, rgb, size,
+    div, prelude::*, px, rgb, size, TaskExt,
 };
 use gpui_platform::application;
 
@@ -130,7 +130,7 @@ fn main() {
                 })
             },
         )
-        .expect("failed to open Zentra settings window");
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }
