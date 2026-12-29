@@ -3,14 +3,16 @@ use std::{sync::{mpsc, Mutex, OnceLock}, thread};
 use windows::Win32::{
     Foundation::{HWND, HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM},
     UI::{
-        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_ESCAPE},
         WindowsAndMessaging::{
             CallNextHookEx, DispatchMessageW, GetAncestor, GetMessageW,
             SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-            WindowFromPoint, GA_ROOT, HHOOK, MSLLHOOKSTRUCT, MSG, WH_MOUSE_LL,
+            WindowFromPoint, GA_ROOT, HHOOK, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WH_MOUSE_LL,
+            WM_KEYDOWN, WM_SYSKEYDOWN,
             WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
             WM_MBUTTONDOWN, WM_MBUTTONUP, SetForegroundWindow, SetWindowPos,
-            GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+            GetWindowRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOPMOST, HWND_TOPMOST, HWND_NOTOPMOST,
         },
     },
 };
@@ -25,6 +27,7 @@ struct ActiveDrag {
     start_y: i32,
     window_x: i32,
     window_y: i32,
+    was_topmost: bool,
     has_moved: bool,
     session: DragSession,
     monitor: monitors::Monitor,
@@ -51,13 +54,27 @@ fn hook_thread() {
             Ok(hook) => hook,
             Err(_) => return,
         };
+        let keyboard_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), HINSTANCE::default(), 0).ok();
         let mut message = MSG::default();
         while GetMessageW(&mut message, HWND::default(), 0, 0).0 > 0 {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        if let Some(keyboard_hook) = keyboard_hook {
+            let _ = UnhookWindowsHookEx(keyboard_hook);
+        }
         let _ = UnhookWindowsHookEx(hook);
     }
+}
+
+unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        if info.vkCode == VK_ESCAPE.0 as u32 {
+            cancel_drag();
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -138,12 +155,17 @@ fn begin_drag(x: i32, y: i32) -> Option<()> {
                 job();
             }
         }).ok()?;
+        let raw = hwnd.0 as isize;
+        let was_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
+        // Raise the dragged window above the zone overlay for the whole gesture.
+        let _ = jobs.send(raise_job(raw));
         *DRAG.get_or_init(|| Mutex::new(None)).lock().ok()? = Some(ActiveDrag {
-            hwnd: hwnd.0 as isize,
+            hwnd: raw,
             start_x: x,
             start_y: y,
             window_x: rect.left,
             window_y: rect.top,
+            was_topmost,
             has_moved: false,
             session,
             monitor,
@@ -206,11 +228,39 @@ fn update_drag_pointer(x: i32, y: i32, settings: &Settings) {
     if settings.show_zone_overlay {
         let pixels = zones.iter().filter_map(|zone| zone.to_pixels(drag.monitor.work_area)).collect::<Vec<_>>();
         if just_started {
-            overlay::show(drag.monitor.work_area, &pixels, selected, settings.overlay_opacity);
+            overlay::show(drag.monitor.work_area, &pixels, selected, settings.overlay_opacity, drag.hwnd);
         } else if previous != selected || !inside_current {
-            overlay::update(drag.monitor.work_area, &pixels, selected, settings.overlay_opacity);
+            overlay::update(drag.monitor.work_area, &pixels, selected, settings.overlay_opacity, drag.hwnd);
         }
     }
+}
+
+fn raise_job(hwnd: isize) -> Job {
+    Box::new(move || unsafe {
+        let _ = SetWindowPos(HWND(hwnd as *mut _), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    })
+}
+
+fn restore_z_order(hwnd: isize, was_topmost: bool) -> Job {
+    Box::new(move || unsafe {
+        if !was_topmost {
+            let _ = SetWindowPos(HWND(hwnd as *mut _), HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    })
+}
+
+/// Escape during a drag returns the window to where the gesture started.
+fn cancel_drag() {
+    let Ok(mut guard) = DRAG.get_or_init(|| Mutex::new(None)).lock() else { return; };
+    let Some(drag) = guard.take() else { return; };
+    drop(guard);
+
+    overlay::hide();
+    let (hwnd, x, y) = (drag.hwnd, drag.window_x, drag.window_y);
+    let _ = drag.jobs.send(Box::new(move || unsafe {
+        let _ = SetWindowPos(HWND(hwnd as *mut _), None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }));
+    let _ = drag.jobs.send(restore_z_order(hwnd, drag.was_topmost));
 }
 
 fn finish_drag(x: i32, y: i32, settings: &Settings) {
@@ -219,6 +269,7 @@ fn finish_drag(x: i32, y: i32, settings: &Settings) {
     drop(guard);
 
     overlay::hide();
+    let _ = drag.jobs.send(restore_z_order(drag.hwnd, drag.was_topmost));
     if !drag.has_moved {
         return;
     }

@@ -37,7 +37,10 @@ The GPUI application owns the visible settings window. The low-level mouse hook 
 - Configurable gesture schema for Shift, Ctrl, Alt, Ctrl+Shift, Alt+Shift, Ctrl+Alt or Win, combined with left, right or middle mouse button.
 - Default gesture: Shift + left mouse button.
 - Global `WH_MOUSE_LL` hook for gesture activation, pointer movement and release.
-- The configured gesture starts a Zentra-controlled free-form drag for left, right or middle mouse buttons after a small pointer-movement threshold. The grabbed point stays under the cursor while the window is moved with Win32 `SetWindowPos`; Zentra does not depend on the target application's `WM_NCLBUTTONDOWN` handling.
+- The configured gesture starts a Zentra-controlled free-form drag for left, right or middle mouse buttons after a small pointer-movement threshold. The grabbed point stays under the cursor while the window is moved with Win32 `SetWindowPos`, executed on a dedicated `zentra-window-mover` thread so the hook callback stays fast. Zentra does not depend on the target application's `WM_NCLBUTTONDOWN` handling.
+- A grab works from any point on the window surface (resolved to its top-level window).
+- The dragged window is raised above the zone overlay for the duration of the drag and its z-order is restored on release.
+- Pressing Escape during a drag cancels it: the window returns to its original position and no snap occurs. Escape is detected by a low-level keyboard hook, so it works without moving the mouse.
 - The initiating button-down, drag movement and button-up are consumed while the gesture is active, preventing the target application from handling the same interaction in parallel. The target window is explicitly foregrounded when the drag begins.
 - Zone hit-testing, monitor work-area tracking, live native overlay rendering after drag initiation, and snapping on gesture release.
 - A native, topmost, click-through overlay showing all available zones and highlighting the zone currently under the pointer. The overlay is synchronously painted when first shown and when its visible state changes.
@@ -47,7 +50,7 @@ The GPUI application owns the visible settings window. The low-level mouse hook 
 
 ## Not implemented yet
 
-This release is version **0.3.3**. The low-level mouse hook owns the configured drag gesture and Zentra repositions the target window with Win32 `SetWindowPos` while the gesture is held. This avoids relying on application-specific handling of synthetic native title-bar messages. The native click-through overlay is updated when the selected zone or monitor changes, rather than being redrawn for every raw mouse event.
+This release is version **0.3.4**. The low-level mouse hook owns the configured drag gesture and Zentra repositions the target window with Win32 `SetWindowPos` while the gesture is held. This avoids relying on application-specific handling of synthetic native title-bar messages. The native click-through overlay is updated when the selected zone or monitor changes, rather than being redrawn for every raw mouse event.
 
 The following work remains:
 
@@ -104,11 +107,3 @@ Keep code comments in English. Update this README whenever project functionality
 ## License
 
 Zentra is distributed under the MIT License. GPUI is licensed separately under Apache-2.0.
-
-
-## Build fix
-
-- Fixed Windows overlay imports and `SetWindowPos` HWND parameter usage for the `windows` 0.58 API.
-- Replaced synthetic native title-bar movement with Zentra-controlled free-form dragging for all configured mouse buttons.
-- Forced an immediate overlay paint when displayed or when its selected zone changes, while keeping the overlay click-through.
-- Removed the redundant nested `unsafe` block from the previous native-move worker path.

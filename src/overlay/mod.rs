@@ -5,7 +5,7 @@ mod win32 {
     use std::sync::{Mutex, OnceLock};
 
     use windows::{
-        core::w,
+    core::w,
         Win32::{
             Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM, COLORREF},
             Graphics::Gdi::{BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect, InvalidateRect, UpdateWindow, PAINTSTRUCT, HGDIOBJ},
@@ -13,7 +13,7 @@ mod win32 {
             UI::WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW,
                 RegisterClassW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
-                CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, LWA_ALPHA,
+                CS_HREDRAW, CS_VREDRAW, LWA_ALPHA,
                 LWA_COLORKEY, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
                 WNDCLASSW, WM_PAINT, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
                 WS_EX_TRANSPARENT, WS_POPUP,
@@ -61,7 +61,8 @@ mod win32 {
         }
     }
 
-    pub fn show(work_area: Rect, zones: &[Rect], selected: Option<usize>, opacity: u8) {
+    /// `above` is the dragged window; the overlay is placed directly beneath it.
+    pub fn show(work_area: Rect, zones: &[Rect], selected: Option<usize>, opacity: u8, above: isize) {
         let (hwnd, alpha) = {
             let Ok(mut current) = state().lock() else { return; };
             current.work_area = work_area;
@@ -74,7 +75,7 @@ mod win32 {
         if hwnd.0.is_null() { return; }
         unsafe {
             let _ = SetLayeredWindowAttributes(hwnd, TRANSPARENT_KEY, alpha.max(80), LWA_COLORKEY | LWA_ALPHA);
-            let _ = SetWindowPos(hwnd, HWND_TOPMOST, work_area.left, work_area.top,
+            let _ = SetWindowPos(hwnd, HWND(above as *mut _), work_area.left, work_area.top,
                 work_area.width(), work_area.height(), SWP_NOACTIVATE | SWP_SHOWWINDOW);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = InvalidateRect(hwnd, None, true);
@@ -87,7 +88,7 @@ mod win32 {
     /// Update the overlay only when its visible state changes. Invalidating a
     /// layered window for every raw mouse event causes needless repainting and
     /// visible flicker during a fast window drag.
-    pub fn update(work_area: Rect, zones: &[Rect], selected: Option<usize>, opacity: u8) {
+    pub fn update(work_area: Rect, zones: &[Rect], selected: Option<usize>, opacity: u8, above: isize) {
         let (hwnd, moved, visual_changed, opacity_changed, alpha) = {
             let Ok(mut current) = state().lock() else { return; };
             let moved = current.work_area != work_area;
@@ -107,7 +108,7 @@ mod win32 {
                 let _ = SetLayeredWindowAttributes(hwnd, TRANSPARENT_KEY, alpha.max(80), LWA_COLORKEY | LWA_ALPHA);
             }
             if moved {
-                let _ = SetWindowPos(hwnd, HWND_TOPMOST, work_area.left, work_area.top,
+                let _ = SetWindowPos(hwnd, HWND(above as *mut _), work_area.left, work_area.top,
                     work_area.width(), work_area.height(), SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
             if visual_changed {
@@ -166,6 +167,6 @@ pub fn initialize() {}
 #[cfg(not(windows))]
 pub fn hide() {}
 #[cfg(not(windows))]
-pub fn show(_: crate::geometry::Rect, _: &[crate::geometry::Rect], _: Option<usize>, _: u8) {}
+pub fn show(_: crate::geometry::Rect, _: &[crate::geometry::Rect], _: Option<usize>, _: u8, _: isize) {}
 #[cfg(not(windows))]
-pub fn update(_: crate::geometry::Rect, _: &[crate::geometry::Rect], _: Option<usize>, _: u8) {}
+pub fn update(_: crate::geometry::Rect, _: &[crate::geometry::Rect], _: Option<usize>, _: u8, _: isize) {}
