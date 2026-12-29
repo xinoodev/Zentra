@@ -106,9 +106,9 @@ pub fn set_bounds(hwnd: isize, bounds: Rect) -> crate::error::ZentraResult<()> {
 
 /// Place a window in `target` and keep it inside `work_area`. Fixed-size windows keep their size and are centred in the target.
 pub fn fit_to(hwnd: isize, target: Rect, work_area: Rect) -> ZentraResult<()> {
+    let insets = invisible_insets(hwnd);
     if is_resizable(hwnd) {
         // `target` is the visible frame; GetWindowRect-based coordinates include an invisible border.
-        let insets = invisible_insets(hwnd);
         let outer = Rect {
             left: target.left - insets.left,
             top: target.top - insets.top,
@@ -124,9 +124,14 @@ pub fn fit_to(hwnd: isize, target: Rect, work_area: Rect) -> ZentraResult<()> {
     }
 
     // Windows enforces the window's own minimum size, so the final rectangle may be larger than requested.
+    // The limits are the work area grown by the invisible border, so the visible frame stays inside it.
     if let Some(actual) = window_rect(hwnd) {
-        let left = actual.left.min(work_area.right - actual.width()).max(work_area.left);
-        let top = actual.top.min(work_area.bottom - actual.height()).max(work_area.top);
+        let left = actual.left
+            .min(work_area.right + insets.right - actual.width())
+            .max(work_area.left - insets.left);
+        let top = actual.top
+            .min(work_area.bottom + insets.bottom - actual.height())
+            .max(work_area.top - insets.top);
         if (left, top) != (actual.left, actual.top) {
             move_to(hwnd, left, top);
         }
