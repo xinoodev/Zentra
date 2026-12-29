@@ -3,6 +3,7 @@ schema_version = 1
 start_with_windows = false
 show_zone_overlay = true
 overlay_opacity = 82
+zone_gap = 0
 active_layout = "columns-2"
 
 [gesture]

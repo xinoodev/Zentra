@@ -42,6 +42,9 @@ pub struct Settings {
     pub show_zone_overlay: bool,
     #[serde(default = "default_opacity")]
     pub overlay_opacity: u8,
+    /// Space in pixels between snapped windows and the work-area edges.
+    #[serde(default)]
+    pub zone_gap: u32,
     #[serde(default = "default_active_layout")]
     pub active_layout: String,
     #[serde(default)]
@@ -61,6 +64,7 @@ impl Default for Settings {
             start_with_windows: false,
             show_zone_overlay: true,
             overlay_opacity: default_opacity(),
+            zone_gap: 0,
             active_layout: "columns-2".into(),
             gesture: GestureSettings::default(),
             layouts: vec![Layout {
@@ -112,6 +116,9 @@ impl Settings {
     pub fn validate(&self) -> ZentraResult<()> {
         if self.overlay_opacity > 100 {
             return Err(ZentraError::Config("overlay_opacity must be between 0 and 100".into()));
+        }
+        if self.zone_gap > 200 {
+            return Err(ZentraError::Config("zone_gap must be between 0 and 200".into()));
         }
         for layout in &self.layouts { layout.validate()?; }
         if !self.active_layout.is_empty() && !self.layouts.is_empty() && !self.layouts.iter().any(|layout| layout.id == self.active_layout) {

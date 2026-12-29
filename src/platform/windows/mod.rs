@@ -10,10 +10,13 @@ pub fn snap_window_to_zone(
     hwnd: isize,
     zone: NormalizedRect,
     monitor: monitors::Monitor,
+    gap: u32,
 ) -> ZentraResult<()> {
-    let target = zone
+    let area = zone
         .to_pixels(monitor.work_area)
         .ok_or_else(|| ZentraError::InvalidLayout("zone could not be resolved".into()))?;
+    // Each zone gives up half the gap per side, so neighbours end up `gap` apart.
+    let target = area.inset(gap as i32 / 2);
 
-    window::set_bounds(hwnd, target)
+    window::fit_to(hwnd, target, monitor.work_area)
 }

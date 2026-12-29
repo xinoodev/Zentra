@@ -44,19 +44,23 @@ The GPUI application owns the visible settings window. The low-level mouse hook 
 - The initiating button-down, drag movement and button-up are consumed while the gesture is active, preventing the target application from handling the same interaction in parallel. The target window is explicitly foregrounded when the drag begins.
 - Zone hit-testing, monitor work-area tracking, live native overlay rendering after drag initiation, and snapping on gesture release.
 - A native, topmost, click-through overlay showing all available zones and highlighting the zone currently under the pointer. The overlay is synchronously painted when first shown and when its visible state changes.
+- Snapped windows are inset by half of `zone_gap` on each side, so neighbouring windows are `zone_gap` pixels apart and the outer edges stay the same distance from the work area (taskbar excluded).
+- Windows that cannot be managed are ignored: shell surfaces (taskbar, desktop), tool windows, minimized and maximized windows, and windows of elevated processes when Zentra is not elevated.
+- Non-resizable windows keep their size and are centred in the selected zone. Resizable windows are fitted to the zone and clamped inside the work area, so minimum sizes enforced by the application cannot push them off-screen.
+- If the dragged window is closed, minimized or maximized during a drag, the drag is abandoned without snapping. A new gesture clears any leftover drag state first.
 - A gesture that remains a click (without dragging) does not snap the window. Releasing an active drag outside every zone leaves the window at its free-form position rather than snapping it to the last or nearest zone.
 - GPUI window showing the current gesture, active layout and settings-file path.
 - Unit tests for geometry, layout interaction and settings serialization.
 
 ## Not implemented yet
 
-This release is version **0.3.4**. The low-level mouse hook owns the configured drag gesture and Zentra repositions the target window with Win32 `SetWindowPos` while the gesture is held. This avoids relying on application-specific handling of synthetic native title-bar messages. The native click-through overlay is updated when the selected zone or monitor changes, rather than being redrawn for every raw mouse event.
+This release is version **0.4.0**. The low-level mouse hook owns the configured drag gesture and Zentra repositions the target window with Win32 `SetWindowPos` while the gesture is held. This avoids relying on application-specific handling of synthetic native title-bar messages. The native click-through overlay is updated when the selected zone or monitor changes, rather than being redrawn for every raw mouse event. All Win32 window operations are centralised in `src/platform/windows/window.rs`.
 
 The following work remains:
 
 - Interactive GPUI controls for changing and saving the gesture, overlay opacity and active layout. The settings schema and persistence layer are in place, but the current GPUI window is informational.
 - Startup-with-Windows registration, tray integration and a polished background/minimize lifecycle.
-- Full DPI-awareness validation, multi-monitor edge-case testing, elevated-window behavior and broad application compatibility testing.
+- Full DPI-awareness validation, multi-monitor edge-case testing and broad application compatibility testing. Elevated windows are skipped rather than moved.
 - Windows build and runtime verification on a machine with the MSVC toolchain and Windows SDK.
 
 ## Build and run
@@ -99,10 +103,6 @@ cargo test
 ```
 
 The geometry, layout and configuration tests are platform-independent. The low-level hook, native window movement and snapping require manual testing on Windows 10+.
-
-## Contributing
-
-Keep code comments in English. Update this README whenever project functionality, architecture, build instructions or configuration changes. Do not describe planned overlay or editor functionality as implemented until it has been built and verified.
 
 ## License
 

@@ -1,23 +1,21 @@
 use std::{sync::{mpsc, Mutex, OnceLock}, thread};
 
 use windows::Win32::{
-    Foundation::{HWND, HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
     UI::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_ESCAPE},
         WindowsAndMessaging::{
-            CallNextHookEx, DispatchMessageW, GetAncestor, GetMessageW,
+            CallNextHookEx, DispatchMessageW, GetMessageW,
             SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-            WindowFromPoint, GA_ROOT, HHOOK, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WH_MOUSE_LL,
+            HHOOK, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WH_MOUSE_LL,
             WM_KEYDOWN, WM_SYSKEYDOWN,
             WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
-            WM_MBUTTONDOWN, WM_MBUTTONUP, SetForegroundWindow, SetWindowPos,
-            GetWindowRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-            GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOPMOST, HWND_TOPMOST, HWND_NOTOPMOST,
+            WM_MBUTTONDOWN, WM_MBUTTONUP,
         },
     },
 };
 
-use crate::{config::{Modifier, MouseButton, Settings}, overlay, platform::windows::{monitors, snap_window_to_zone}, zones::interaction::DragSession};
+use crate::{config::{Modifier, MouseButton, Settings}, overlay, platform::windows::{monitors, snap_window_to_zone, window}, zones::interaction::DragSession};
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -90,10 +88,13 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     let y = info.pt.y;
     let button = settings.gesture.mouse_button;
 
-    if is_button_down(event, button) && modifier_down(settings.gesture.modifier)
-        && begin_drag(x, y).is_some()
-    {
-        return LRESULT(1);
+    if is_button_down(event, button) && modifier_down(settings.gesture.modifier) {
+        // A press while a previous drag is still tracked means its button-up was
+        // lost, so end that stale drag before starting a new one.
+        end_stale_drag();
+        if begin_drag(x, y).is_some() {
+            return LRESULT(1);
+        }
     }
 
     // Movement itself is handled by Windows' native caption drag, so moves and
@@ -137,44 +138,49 @@ fn modifier_down(modifier: Modifier) -> bool {
 }
 
 fn begin_drag(x: i32, y: i32) -> Option<()> {
-    let point = POINT { x, y };
-    unsafe {
-        let child = WindowFromPoint(point);
-        if child.0.is_null() { return None; }
-        let hwnd = GetAncestor(child, GA_ROOT);
-        if hwnd.0.is_null() { return None; }
-        let monitor = monitors::enumerate().into_iter().find(|monitor| {
-            x >= monitor.bounds.left && x < monitor.bounds.right && y >= monitor.bounds.top && y < monitor.bounds.bottom
-        })?;
-        let session = DragSession::new(hwnd.0 as isize, monitor.work_area)?;
-        let mut rect = RECT::default();
-        GetWindowRect(hwnd, &mut rect).ok()?;
-        let (jobs, queue) = mpsc::channel::<Job>();
-        thread::Builder::new().name("zentra-window-mover".into()).spawn(move || {
-            for job in queue {
-                job();
-            }
-        }).ok()?;
-        let raw = hwnd.0 as isize;
-        let was_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
-        // Raise the dragged window above the zone overlay for the whole gesture.
-        let _ = jobs.send(raise_job(raw));
-        *DRAG.get_or_init(|| Mutex::new(None)).lock().ok()? = Some(ActiveDrag {
-            hwnd: raw,
-            start_x: x,
-            start_y: y,
-            window_x: rect.left,
-            window_y: rect.top,
-            was_topmost,
-            has_moved: false,
-            session,
-            monitor,
-            jobs,
-        });
-        let _ = SetForegroundWindow(hwnd);
-
-        Some(())
+    let hwnd = window::window_at(x, y)?;
+    if !window::is_manageable(hwnd) || window::blocked_by_elevation(hwnd) {
+        return None;
     }
+    let monitor = monitors::enumerate().into_iter().find(|monitor| {
+        x >= monitor.bounds.left && x < monitor.bounds.right && y >= monitor.bounds.top && y < monitor.bounds.bottom
+    })?;
+    let session = DragSession::new(hwnd, monitor.work_area)?;
+    let rect = window::window_rect(hwnd)?;
+    let (jobs, queue) = mpsc::channel::<Job>();
+    thread::Builder::new().name("zentra-window-mover".into()).spawn(move || {
+        for job in queue {
+            job();
+        }
+    }).ok()?;
+    let was_topmost = window::is_topmost(hwnd);
+    // Raise the dragged window above the zone overlay for the whole gesture.
+    let _ = jobs.send(raise_job(hwnd));
+    *DRAG.get_or_init(|| Mutex::new(None)).lock().ok()? = Some(ActiveDrag {
+        hwnd,
+        start_x: x,
+        start_y: y,
+        window_x: rect.left,
+        window_y: rect.top,
+        was_topmost,
+        has_moved: false,
+        session,
+        monitor,
+        jobs,
+    });
+    window::bring_to_front(hwnd);
+
+    Some(())
+}
+
+/// Clears a drag left over from an earlier gesture and restores its z-order.
+fn end_stale_drag() {
+    let Ok(mut guard) = DRAG.get_or_init(|| Mutex::new(None)).lock() else { return; };
+    let Some(drag) = guard.take() else { return; };
+    drop(guard);
+
+    overlay::hide();
+    let _ = drag.jobs.send(restore_z_order(drag.hwnd, drag.was_topmost));
 }
 
 fn update_drag_pointer(x: i32, y: i32, settings: &Settings) {
@@ -196,16 +202,16 @@ fn update_drag_pointer(x: i32, y: i32, settings: &Settings) {
     let target_x = drag.window_x + x - drag.start_x;
     let target_y = drag.window_y + y - drag.start_y;
     let hwnd = drag.hwnd;
-    let _ = drag.jobs.send(Box::new(move || unsafe {
-        let _ = SetWindowPos(
-            HWND(hwnd as *mut _),
-            None,
-            target_x,
-            target_y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+    if !window::is_active(hwnd) {
+        // The window was closed, minimized or maximized during the drag.
+        drop(guard);
+        end_stale_drag();
+        return;
+    }
+    let _ = drag.jobs.send(Box::new(move || {
+        if window::is_active(hwnd) {
+            window::move_to(hwnd, target_x, target_y);
+        }
     }));
 
     // Re-enumerate displays only after the pointer leaves the current one.
@@ -236,15 +242,13 @@ fn update_drag_pointer(x: i32, y: i32, settings: &Settings) {
 }
 
 fn raise_job(hwnd: isize) -> Job {
-    Box::new(move || unsafe {
-        let _ = SetWindowPos(HWND(hwnd as *mut _), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    })
+    Box::new(move || window::set_topmost(hwnd, true))
 }
 
 fn restore_z_order(hwnd: isize, was_topmost: bool) -> Job {
-    Box::new(move || unsafe {
+    Box::new(move || {
         if !was_topmost {
-            let _ = SetWindowPos(HWND(hwnd as *mut _), HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            window::set_topmost(hwnd, false);
         }
     })
 }
@@ -257,8 +261,10 @@ fn cancel_drag() {
 
     overlay::hide();
     let (hwnd, x, y) = (drag.hwnd, drag.window_x, drag.window_y);
-    let _ = drag.jobs.send(Box::new(move || unsafe {
-        let _ = SetWindowPos(HWND(hwnd as *mut _), None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    let _ = drag.jobs.send(Box::new(move || {
+        if window::is_active(hwnd) {
+            window::move_to(hwnd, x, y);
+        }
     }));
     let _ = drag.jobs.send(restore_z_order(hwnd, drag.was_topmost));
 }
@@ -281,8 +287,11 @@ fn finish_drag(x: i32, y: i32, settings: &Settings) {
     let Some(hit) = drag.session.finish() else { return; };
     let Some(zone) = zones.get(hit.index).copied() else { return; };
     let (hwnd, monitor) = (drag.hwnd, drag.monitor);
+    let gap = settings.zone_gap;
     // Queued after the last move, so the snap always lands on the final position.
     let _ = drag.jobs.send(Box::new(move || {
-        let _ = snap_window_to_zone(hwnd, zone, monitor);
+        if window::is_active(hwnd) {
+            let _ = snap_window_to_zone(hwnd, zone, monitor, gap);
+        }
     }));
 }

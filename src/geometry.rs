@@ -22,7 +22,19 @@ impl Rect {
     pub fn is_valid(self) -> bool {
         self.width() > 0 && self.height() > 0
     }
+
+    pub fn inset(self, amount: i32) -> Rect {
+        Rect {
+            left: self.left + amount,
+            top: self.top + amount,
+            right: self.right - amount,
+            bottom: self.bottom - amount,
+        }
+    }
 }
+
+// Tolerates f32 rounding when zone edges are summed, e.g. 0.1 + 0.9.
+const EDGE_EPSILON: f32 = 1e-6;
 
 /// Normalized rectangle relative to a monitor work area.
 /// Values are in the inclusive range [0, 1].
@@ -44,8 +56,8 @@ impl NormalizedRect {
             && self.y >= 0.0
             && self.width > 0.0
             && self.height > 0.0
-            && self.x + self.width <= 1.0
-            && self.y + self.height <= 1.0
+            && self.x + self.width <= 1.0 + EDGE_EPSILON
+            && self.y + self.height <= 1.0 + EDGE_EPSILON
     }
 
     pub fn to_pixels(self, area: Rect) -> Option<Rect> {
