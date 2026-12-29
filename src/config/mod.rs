@@ -67,12 +67,7 @@ impl Default for Settings {
             zone_gap: 0,
             active_layout: "columns-2".into(),
             gesture: GestureSettings::default(),
-            layouts: vec![Layout {
-                id: "columns-2".into(),
-                name: "Two columns".into(),
-                monitor: "primary".into(),
-                zones: crate::zones::engine::ZoneEngine::two_columns(),
-            }],
+            layouts: Vec::new(),
         }
     }
 }
@@ -121,15 +116,28 @@ impl Settings {
             return Err(ZentraError::Config("zone_gap must be between 0 and 200".into()));
         }
         for layout in &self.layouts { layout.validate()?; }
-        if !self.active_layout.is_empty() && !self.layouts.is_empty() && !self.layouts.iter().any(|layout| layout.id == self.active_layout) {
+        if !self.active_layout.is_empty() && !self.available_layouts().iter().any(|layout| layout.id == self.active_layout) {
             return Err(ZentraError::Config("active_layout does not match an available layout".into()));
         }
         Ok(())
     }
 
+    /// Predefined layouts followed by user layouts; a user layout with the same `id` replaces the predefined one.
+    pub fn available_layouts(&self) -> Vec<Layout> {
+        let mut layouts = Layout::predefined();
+        for custom in &self.layouts {
+            match layouts.iter_mut().find(|layout| layout.id == custom.id) {
+                Some(existing) => *existing = custom.clone(),
+                None => layouts.push(custom.clone()),
+            }
+        }
+        layouts
+    }
+
     pub fn active_zones(&self) -> Vec<crate::geometry::NormalizedRect> {
-        self.layouts.iter().find(|layout| layout.id == self.active_layout)
-            .or_else(|| self.layouts.first()).map(|layout| layout.zones.clone())
+        let layouts = self.available_layouts();
+        layouts.iter().find(|layout| layout.id == self.active_layout)
+            .or_else(|| layouts.first()).map(|layout| layout.zones.clone())
             .unwrap_or_else(crate::zones::engine::ZoneEngine::two_columns)
     }
 }
@@ -144,6 +152,26 @@ mod tests {
         assert_eq!(settings.gesture.modifier, Modifier::Shift);
         assert_eq!(settings.gesture.mouse_button, MouseButton::Left);
         assert_eq!(settings.active_zones().len(), 2);
+    }
+
+    #[test]
+    fn selects_predefined_layout_by_id() {
+        let settings = Settings { active_layout: "grid-2x2".into(), ..Settings::default() };
+        assert!(settings.validate().is_ok());
+        assert_eq!(settings.active_zones().len(), 4);
+    }
+
+    #[test]
+    fn user_layout_replaces_predefined_layout_with_same_id() {
+        let custom = Layout {
+            id: "columns-2".into(),
+            name: "Custom".into(),
+            monitor: "primary".into(),
+            zones: crate::zones::engine::ZoneEngine::rows(&[1.0, 1.0, 1.0]),
+        };
+        let settings = Settings { layouts: vec![custom], ..Settings::default() };
+        assert_eq!(settings.available_layouts().len(), Layout::predefined().len());
+        assert_eq!(settings.active_zones().len(), 3);
     }
 
     #[test]

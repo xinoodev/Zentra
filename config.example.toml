@@ -6,6 +6,10 @@ overlay_opacity = 82
 zone_gap = 0
 active_layout = "columns-2"
 
+# Predefined layouts (no need to define them): columns-2, columns-3, columns-wide-narrow,
+# rows-2, rows-large-small, grid-2x2, focus-and-stack, main-and-sidebars.
+# A [[layouts]] entry with the same id replaces the predefined one.
+
 [gesture]
 modifier = "shift"
 mouse_button = "left"

@@ -53,8 +53,9 @@ fn gesture_label(settings: &Settings) -> String {
 
 pub fn run(settings: Settings, config_path: String) {
     let gesture: SharedString = gesture_label(&settings).into();
-    let layout: SharedString = settings.layouts.iter().find(|layout| layout.id == settings.active_layout)
-        .or_else(|| settings.layouts.first()).map(|layout| layout.name.clone())
+    let layouts = settings.available_layouts();
+    let layout: SharedString = layouts.iter().find(|layout| layout.id == settings.active_layout)
+        .or_else(|| layouts.first()).map(|layout| layout.name.clone())
         .unwrap_or_else(|| "Two columns".into()).into();
     let config_path: SharedString = config_path.into();
     application().run(move |cx: &mut App| {
