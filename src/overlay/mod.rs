@@ -135,10 +135,10 @@ mod win32 {
 
             for (index, zone) in zones.iter().enumerate() {
                 let rect = RECT {
-                    left: zone.left - work.left + 5,
-                    top: zone.top - work.top + 5,
-                    right: zone.right - work.left - 5,
-                    bottom: zone.bottom - work.top - 5,
+                    left: zone.left - work.left,
+                    top: zone.top - work.top,
+                    right: zone.right - work.left,
+                    bottom: zone.bottom - work.top,
                 };
                 let (fill, edge) = if Some(index) == selected {
                     (COLORREF(0x00B66A2A), COLORREF(0x00FFD18A))

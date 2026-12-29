@@ -15,7 +15,7 @@ use windows::Win32::{
     },
 };
 
-use crate::{config::{Modifier, MouseButton, Settings}, overlay, platform::windows::{monitors, snap_window_to_zone, window}, zones::interaction::DragSession};
+use crate::{config::{Modifier, MouseButton, Settings}, overlay, platform::windows::{monitors, snap_window_to_zone, window, zone_target}, zones::interaction::DragSession};
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -232,7 +232,7 @@ fn update_drag_pointer(x: i32, y: i32, settings: &Settings) {
     drag.session.update_pointer(&zones, x, y);
     let selected = drag.session.selected_zone.map(|hit| hit.index);
     if settings.show_zone_overlay {
-        let pixels = zones.iter().filter_map(|zone| zone.to_pixels(drag.monitor.work_area)).collect::<Vec<_>>();
+        let pixels = zones.iter().filter_map(|zone| zone_target(*zone, drag.monitor.work_area, settings.zone_gap)).collect::<Vec<_>>();
         if just_started {
             overlay::show(drag.monitor.work_area, &pixels, selected, settings.overlay_opacity, drag.hwnd);
         } else if previous != selected || !inside_current {
