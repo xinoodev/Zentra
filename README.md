@@ -23,7 +23,7 @@ The project uses Rust, Win32 and GPUI. The application is packaged as **one proc
 | `src/main.rs` | Single executable entry point and application startup |
 | `src/ui/` | GPUI settings-window shell |
 | `src/input/` | Global low-level mouse hook and gesture state |
-| `src/overlay/` | Reserved boundary for the native transparent zone overlay |
+| `src/overlay/` | Native transparent, click-through zone preview |
 | `src/config/` | Serializable settings, validation and user configuration persistence |
 | `src/zones/` | Platform-independent layouts, hit-testing and drag-session state |
 | `src/platform/windows/` | Win32 monitor discovery, window positioning and snapping |
@@ -37,18 +37,20 @@ The GPUI application owns the visible settings window. The low-level mouse hook 
 - Configurable gesture schema for Shift, Ctrl, Alt, Ctrl+Shift, Alt+Shift, Ctrl+Alt or Win, combined with left, right or middle mouse button.
 - Default gesture: Shift + left mouse button.
 - Global `WH_MOUSE_LL` hook for gesture activation, pointer movement and release.
-- Window movement is handled by Zentra while the configured gesture is active; the initiating click is consumed so it is not also delivered as an ordinary click to the target application.
-- Zone hit-testing, monitor work-area selection, and snapping on gesture release.
+- The configured gesture starts a Zentra-controlled free-form drag for left, right or middle mouse buttons after a small pointer-movement threshold. The grabbed point stays under the cursor while the window is moved with Win32 `SetWindowPos`; Zentra does not depend on the target application's `WM_NCLBUTTONDOWN` handling.
+- The initiating button-down, drag movement and button-up are consumed while the gesture is active, preventing the target application from handling the same interaction in parallel. The target window is explicitly foregrounded when the drag begins.
+- Zone hit-testing, monitor work-area tracking, live native overlay rendering after drag initiation, and snapping on gesture release.
+- A native, topmost, click-through overlay showing all available zones and highlighting the zone currently under the pointer. The overlay is synchronously painted when first shown and when its visible state changes.
+- A gesture that remains a click (without dragging) does not snap the window. Releasing an active drag outside every zone leaves the window at its free-form position rather than snapping it to the last or nearest zone.
 - GPUI window showing the current gesture, active layout and settings-file path.
 - Unit tests for geometry, layout interaction and settings serialization.
 
 ## Not implemented yet
 
-This release is version **0.3.2** and includes a Rust type-inference fix in the GPUI configuration UI (`SharedString` is now explicit for the gesture label).
+This release is version **0.3.3**. The low-level mouse hook owns the configured drag gesture and Zentra repositions the target window with Win32 `SetWindowPos` while the gesture is held. This avoids relying on application-specific handling of synthetic native title-bar messages. The native click-through overlay is updated when the selected zone or monitor changes, rather than being redrawn for every raw mouse event.
 
-, marking the single-executable integration and initial gesture-driven window-zoning workflow. Some planned user-facing functionality and validation are still in progress. The following work remains:
+The following work remains:
 
-- Native transparent overlay rendering and live visual highlighting. The current build performs zone hit-testing without drawing the overlay.
 - Interactive GPUI controls for changing and saving the gesture, overlay opacity and active layout. The settings schema and persistence layer are in place, but the current GPUI window is informational.
 - Startup-with-Windows registration, tray integration and a polished background/minimize lifecycle.
 - Full DPI-awareness validation, multi-monitor edge-case testing, elevated-window behavior and broad application compatibility testing.
@@ -75,7 +77,7 @@ GPUI is pre-1.0 and may introduce breaking API changes. Zentra currently targets
 
 On Windows, the application creates its settings file on first launch in the user's configuration directory, under `Zentra/config.toml`. `config.example.toml` documents the current schema.
 
-The gesture is represented by a modifier and mouse button. Layout coordinates are normalized to the monitor work area, where `(0, 0)` is the top-left corner and `(1, 1)` is the bottom-right corner. The overlay opacity setting is stored for the upcoming overlay implementation.
+The gesture is represented by a modifier and mouse button. Layout coordinates are normalized to the monitor work area, where `(0, 0)` is the top-left corner and `(1, 1)` is the bottom-right corner. The overlay opacity setting controls the native preview transparency. While a gesture is held, Zentra waits for a small pointer movement before showing the overlay and moving the window, preserving the cursor-to-window offset. On release, it snaps only when the pointer is inside a defined zone; a click without a drag does not snap.
 
 ## Performance principles
 
@@ -102,3 +104,11 @@ Keep code comments in English. Update this README whenever project functionality
 ## License
 
 Zentra is distributed under the MIT License. GPUI is licensed separately under Apache-2.0.
+
+
+## Build fix
+
+- Fixed Windows overlay imports and `SetWindowPos` HWND parameter usage for the `windows` 0.58 API.
+- Replaced synthetic native title-bar movement with Zentra-controlled free-form dragging for all configured mouse buttons.
+- Forced an immediate overlay paint when displayed or when its selected zone changes, while keeping the overlay click-through.
+- Removed the redundant nested `unsafe` block from the previous native-move worker path.

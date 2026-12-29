@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 /// Pixel rectangle using signed coordinates, so monitors left/above the
 /// primary display are represented correctly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
     pub left: i32,
     pub top: i32,

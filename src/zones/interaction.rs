@@ -22,7 +22,7 @@ impl ZoneInteraction {
     }
 }
 
-/// State for one active native move/size operation.
+/// State for one active gesture-driven window drag.
 /// The platform layer owns the HWND; this type stays platform-independent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DragSession {
@@ -84,5 +84,13 @@ mod tests {
         let mut session = DragSession::new(42, work_area()).unwrap();
         session.update_pointer(&zones, 1200, 600);
         assert_eq!(session.finish().unwrap().index, 1);
+    }
+
+    #[test]
+    fn drag_session_does_not_snap_when_released_outside_zones() {
+        let zones = ZoneEngine::two_columns();
+        let mut session = DragSession::new(42, work_area()).unwrap();
+        session.update_pointer(&zones, 2100, 600);
+        assert!(session.finish().is_none());
     }
 }

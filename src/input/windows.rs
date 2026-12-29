@@ -1,29 +1,39 @@
-use std::{sync::{Mutex, OnceLock}, thread};
+use std::{sync::{mpsc, Mutex, OnceLock}, thread};
 
 use windows::Win32::{
-    Foundation::{HWND, HINSTANCE, LPARAM, LRESULT, POINT, WPARAM},
+    Foundation::{HWND, HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM},
     UI::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT},
         WindowsAndMessaging::{
             CallNextHookEx, DispatchMessageW, GetAncestor, GetMessageW,
-            GetWindowRect, SetWindowsHookExW, SetWindowPos,
-            TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT,
-            HHOOK, MSLLHOOKSTRUCT, MSG, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, SWP_NOSIZE,
-            WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-            SWP_NOACTIVATE, SWP_NOZORDER,
+            SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+            WindowFromPoint, GA_ROOT, HHOOK, MSLLHOOKSTRUCT, MSG, WH_MOUSE_LL,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+            WM_MBUTTONDOWN, WM_MBUTTONUP, SetForegroundWindow, SetWindowPos,
+            GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
         },
     },
 };
 
-use crate::{config::{Modifier, MouseButton, Settings}, platform::windows::{monitors, snap_window_to_zone}, zones::interaction::DragSession};
+use crate::{config::{Modifier, MouseButton, Settings}, overlay, platform::windows::{monitors, snap_window_to_zone}, zones::interaction::DragSession};
 
-#[derive(Clone, Copy)]
+type Job = Box<dyn FnOnce() + Send>;
+
 struct ActiveDrag {
     hwnd: isize,
-    offset_x: i32,
-    offset_y: i32,
+    start_x: i32,
+    start_y: i32,
+    window_x: i32,
+    window_y: i32,
+    has_moved: bool,
     session: DragSession,
+    monitor: monitors::Monitor,
+    // Window moves and the final snap run in order on a worker thread, so the
+    // hook never blocks on cross-thread window calls.
+    jobs: mpsc::Sender<Job>,
 }
+
+const DRAG_START_THRESHOLD: i32 = 3;
 
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
 static DRAG: OnceLock<Mutex<Option<ActiveDrag>>> = OnceLock::new();
@@ -35,6 +45,7 @@ pub fn start(settings: Settings) {
 }
 
 fn hook_thread() {
+    overlay::initialize();
     unsafe {
         let hook = match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), HINSTANCE::default(), 0) {
             Ok(hook) => hook,
@@ -62,22 +73,20 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     let y = info.pt.y;
     let button = settings.gesture.mouse_button;
 
-    if is_button_down(event, button) && modifier_down(settings.gesture.modifier) {
-        if begin_drag(x, y).is_some() {
-            return LRESULT(1);
-        }
+    if is_button_down(event, button) && modifier_down(settings.gesture.modifier)
+        && begin_drag(x, y).is_some()
+    {
+        return LRESULT(1);
     }
 
+    // Movement itself is handled by Windows' native caption drag, so moves and
+    // the button-up are observed here but never consumed.
     if event == WM_MOUSEMOVE {
-        if move_drag(x, y) {
-            return LRESULT(1);
-        }
+        update_drag_pointer(x, y, settings);
     }
 
     if is_button_up(event, button) {
-        if finish_drag(x, y, settings) {
-            return LRESULT(1);
-        }
+        finish_drag(x, y, settings);
     }
 
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
@@ -117,50 +126,112 @@ fn begin_drag(x: i32, y: i32) -> Option<()> {
         if child.0.is_null() { return None; }
         let hwnd = GetAncestor(child, GA_ROOT);
         if hwnd.0.is_null() { return None; }
-        let mut rect = windows::Win32::Foundation::RECT::default();
-        GetWindowRect(hwnd, &mut rect).ok()?;
         let monitor = monitors::enumerate().into_iter().find(|monitor| {
             x >= monitor.bounds.left && x < monitor.bounds.right && y >= monitor.bounds.top && y < monitor.bounds.bottom
         })?;
-        let settings = SETTINGS.get()?;
-        let mut session = DragSession::new(hwnd.0 as isize, monitor.work_area)?;
-        session.update_pointer(&settings.active_zones(), x, y);
+        let session = DragSession::new(hwnd.0 as isize, monitor.work_area)?;
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        let (jobs, queue) = mpsc::channel::<Job>();
+        thread::Builder::new().name("zentra-window-mover".into()).spawn(move || {
+            for job in queue {
+                job();
+            }
+        }).ok()?;
         *DRAG.get_or_init(|| Mutex::new(None)).lock().ok()? = Some(ActiveDrag {
             hwnd: hwnd.0 as isize,
-            offset_x: x - rect.left,
-            offset_y: y - rect.top,
+            start_x: x,
+            start_y: y,
+            window_x: rect.left,
+            window_y: rect.top,
+            has_moved: false,
             session,
+            monitor,
+            jobs,
         });
+        let _ = SetForegroundWindow(hwnd);
+
         Some(())
     }
 }
 
-fn move_drag(x: i32, y: i32) -> bool {
-    let Ok(mut guard) = DRAG.get_or_init(|| Mutex::new(None)).lock() else { return false; };
-    let Some(drag) = guard.as_mut() else { return false; };
-    if let Some(monitor) = monitors::enumerate().into_iter().find(|monitor| {
-        x >= monitor.bounds.left && x < monitor.bounds.right && y >= monitor.bounds.top && y < monitor.bounds.bottom
-    }) {
-        drag.session.monitor_work_area = monitor.work_area;
+fn update_drag_pointer(x: i32, y: i32, settings: &Settings) {
+    let Ok(mut guard) = DRAG.get_or_init(|| Mutex::new(None)).lock() else { return; };
+    let Some(drag) = guard.as_mut() else { return; };
+
+    // A click without an actual drag must not snap the window. Start moving
+    // only after the pointer passes a small threshold, like FancyZones.
+    let just_started = !drag.has_moved;
+    if just_started {
+        let delta_x = (x - drag.start_x).abs();
+        let delta_y = (y - drag.start_y).abs();
+        if delta_x < DRAG_START_THRESHOLD && delta_y < DRAG_START_THRESHOLD {
+            return;
+        }
+        drag.has_moved = true;
     }
-    drag.session.update_pointer(&SETTINGS.get().map(Settings::active_zones).unwrap_or_default(), x, y);
-    unsafe {
-        let _ = SetWindowPos(HWND(drag.hwnd as *mut _), None, x - drag.offset_x, y - drag.offset_y, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+
+    let target_x = drag.window_x + x - drag.start_x;
+    let target_y = drag.window_y + y - drag.start_y;
+    let hwnd = drag.hwnd;
+    let _ = drag.jobs.send(Box::new(move || unsafe {
+        let _ = SetWindowPos(
+            HWND(hwnd as *mut _),
+            None,
+            target_x,
+            target_y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }));
+
+    // Re-enumerate displays only after the pointer leaves the current one.
+    let inside_current = x >= drag.monitor.bounds.left && x < drag.monitor.bounds.right
+        && y >= drag.monitor.bounds.top && y < drag.monitor.bounds.bottom;
+    if !inside_current {
+        if let Some(monitor) = monitors::enumerate().into_iter().find(|monitor| {
+            x >= monitor.bounds.left && x < monitor.bounds.right
+                && y >= monitor.bounds.top && y < monitor.bounds.bottom
+        }) {
+            drag.monitor = monitor;
+            drag.session.monitor_work_area = monitor.work_area;
+        }
     }
-    true
+
+    let zones = settings.active_zones();
+    let previous = drag.session.selected_zone.map(|hit| hit.index);
+    drag.session.update_pointer(&zones, x, y);
+    let selected = drag.session.selected_zone.map(|hit| hit.index);
+    if settings.show_zone_overlay {
+        let pixels = zones.iter().filter_map(|zone| zone.to_pixels(drag.monitor.work_area)).collect::<Vec<_>>();
+        if just_started {
+            overlay::show(drag.monitor.work_area, &pixels, selected, settings.overlay_opacity);
+        } else if previous != selected || !inside_current {
+            overlay::update(drag.monitor.work_area, &pixels, selected, settings.overlay_opacity);
+        }
+    }
 }
 
-fn finish_drag(x: i32, y: i32, settings: &Settings) -> bool {
-    let Ok(mut guard) = DRAG.get_or_init(|| Mutex::new(None)).lock() else { return false; };
-    let Some(mut drag) = guard.take() else { return false; };
-    drag.session.update_pointer(&settings.active_zones(), x, y);
-    let Some(hit) = drag.session.finish() else { return true; };
-    let Some(monitor) = monitors::enumerate().into_iter().find(|monitor| {
-        x >= monitor.bounds.left && x < monitor.bounds.right && y >= monitor.bounds.top && y < monitor.bounds.bottom
-    }) else { return true; };
-    let zones = settings.active_zones();
-    if let Some(zone) = zones.get(hit.index).copied() {
-        let _ = snap_window_to_zone(drag.hwnd, zone, monitor);
+fn finish_drag(x: i32, y: i32, settings: &Settings) {
+    let Ok(mut guard) = DRAG.get_or_init(|| Mutex::new(None)).lock() else { return; };
+    let Some(mut drag) = guard.take() else { return; };
+    drop(guard);
+
+    overlay::hide();
+    if !drag.has_moved {
+        return;
     }
-    true
+
+    let zones = settings.active_zones();
+    drag.session.update_pointer(&zones, x, y);
+
+    // Releasing outside every zone leaves the window at its free-form position.
+    let Some(hit) = drag.session.finish() else { return; };
+    let Some(zone) = zones.get(hit.index).copied() else { return; };
+    let (hwnd, monitor) = (drag.hwnd, drag.monitor);
+    // Queued after the last move, so the snap always lands on the final position.
+    let _ = drag.jobs.send(Box::new(move || {
+        let _ = snap_window_to_zone(hwnd, zone, monitor);
+    }));
 }

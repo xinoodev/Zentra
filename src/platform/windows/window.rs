@@ -25,7 +25,7 @@ pub fn enumerate_top_level() -> Vec<WindowInfo> {
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
-        if GetWindow(hwnd, GW_OWNER).map_or(false, |owner| !owner.0.is_null()) {
+        if GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.0.is_null()) {
             return BOOL(1);
         }
         if (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0) != 0 {

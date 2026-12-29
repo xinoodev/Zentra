@@ -3,9 +3,10 @@ use std::{fs, path::PathBuf};
 
 use crate::{error::{ZentraError, ZentraResult}, zones::layout::Layout};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Modifier {
+    #[default]
     Shift,
     Ctrl,
     Alt,
@@ -15,34 +16,21 @@ pub enum Modifier {
     Win,
 }
 
-impl Default for Modifier {
-    fn default() -> Self { Self::Shift }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MouseButton {
+    #[default]
     Left,
     Right,
     Middle,
 }
 
-impl Default for MouseButton {
-    fn default() -> Self { Self::Left }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GestureSettings {
     #[serde(default)]
     pub modifier: Modifier,
     #[serde(default)]
     pub mouse_button: MouseButton,
-}
-
-impl Default for GestureSettings {
-    fn default() -> Self {
-        Self { modifier: Modifier::default(), mouse_button: MouseButton::default() }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
