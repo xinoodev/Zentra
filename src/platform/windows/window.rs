@@ -1,6 +1,9 @@
+use std::ffi::c_void;
+
 use crate::error::{ZentraError, ZentraResult};
 use crate::geometry::Rect;
 use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -104,7 +107,15 @@ pub fn set_bounds(hwnd: isize, bounds: Rect) -> crate::error::ZentraResult<()> {
 /// Place a window in `target` and keep it inside `work_area`. Fixed-size windows keep their size and are centred in the target.
 pub fn fit_to(hwnd: isize, target: Rect, work_area: Rect) -> ZentraResult<()> {
     if is_resizable(hwnd) {
-        set_bounds(hwnd, target)?;
+        // `target` is the visible frame; GetWindowRect-based coordinates include an invisible border.
+        let insets = invisible_insets(hwnd);
+        let outer = Rect {
+            left: target.left - insets.left,
+            top: target.top - insets.top,
+            right: target.right + insets.right,
+            bottom: target.bottom + insets.bottom,
+        };
+        set_bounds(hwnd, outer)?;
     } else {
         let size = window_rect(hwnd).ok_or_else(not_found)?;
         let left = target.left + (target.width() - size.width()) / 2;
@@ -125,6 +136,30 @@ pub fn fit_to(hwnd: isize, target: Rect, work_area: Rect) -> ZentraResult<()> {
 
 fn not_found() -> ZentraError {
     ZentraError::Windows("window is no longer available".into())
+}
+
+/// Space between the window's `GetWindowRect` bounds and its visible frame (DWM shadow and resize border on Windows 10/11).
+fn invisible_insets(hwnd: isize) -> Rect {
+    let zero = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+    let Some(outer) = window_rect(hwnd) else { return zero; };
+    let mut visible = RECT::default();
+    let queried = unsafe {
+        DwmGetWindowAttribute(
+            HWND(hwnd as *mut _),
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut visible as *mut RECT as *mut c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if queried.is_err() {
+        return zero;
+    }
+    Rect {
+        left: visible.left - outer.left,
+        top: visible.top - outer.top,
+        right: outer.right - visible.right,
+        bottom: outer.bottom - visible.bottom,
+    }
 }
 
 /// Top-level window under a screen point, resolved from any child control.
