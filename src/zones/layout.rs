@@ -57,9 +57,77 @@ impl Layout {
     }
 }
 
+/// Maximum number of layouts accepted from a single import file.
+pub const MAX_IMPORTED_LAYOUTS: usize = 100;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LayoutFile {
+    #[serde(default)]
+    layouts: Vec<Layout>,
+}
+
+/// Serializes layouts into a TOML document that `import_layouts` can read back.
+pub fn export_layouts(layouts: &[Layout]) -> Result<String, String> {
+    let file = LayoutFile { layouts: layouts.to_vec() };
+    toml::to_string_pretty(&file).map_err(|error| error.to_string())
+}
+
+/// Parses and validates a TOML layout document. Nothing is returned unless every layout is valid.
+pub fn import_layouts(input: &str) -> Result<Vec<Layout>, String> {
+    let file: LayoutFile = toml::from_str(input).map_err(|error| format!("invalid layout file: {error}"))?;
+    if file.layouts.is_empty() {
+        return Err("the file does not contain any layouts".into());
+    }
+    if file.layouts.len() > MAX_IMPORTED_LAYOUTS {
+        return Err(format!("a layout file can contain at most {MAX_IMPORTED_LAYOUTS} layouts"));
+    }
+    file.layouts
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut layout)| {
+            layout.name = layout.name.trim().to_string();
+            if layout.name.is_empty() {
+                return Err(format!("layout {} has no name", index + 1));
+            }
+            layout.validate().map_err(|error| format!("layout '{}': {error}", layout.name))?;
+            Ok(layout)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exported_layouts_round_trip_through_import() {
+        let layouts = Layout::predefined();
+        let text = export_layouts(&layouts).unwrap();
+        let imported = import_layouts(&text).unwrap();
+        assert_eq!(imported.len(), layouts.len());
+        assert_eq!(imported[0].id, layouts[0].id);
+    }
+
+    #[test]
+    fn import_rejects_empty_and_overlapping_files() {
+        assert!(import_layouts("layouts = []").is_err());
+        let overlapping = r#"
+            [[layouts]]
+            id = "bad"
+            name = "Bad"
+            [[layouts.zones]]
+            x = 0.0
+            y = 0.0
+            width = 0.6
+            height = 1.0
+            [[layouts.zones]]
+            x = 0.5
+            y = 0.0
+            width = 0.5
+            height = 1.0
+        "#;
+        assert!(import_layouts(overlapping).is_err());
+    }
 
     #[test]
     fn predefined_layouts_are_valid_and_have_unique_ids() {

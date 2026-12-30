@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::{App, Bounds, Context, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Point, Render, ScrollEvent, ScrollHandle, SharedString, Stateful, Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, relative, rgb, size, TaskExt};
+use gpui::{App, Bounds, Context, FocusHandle, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Point, Render, ScrollEvent, ScrollHandle, SharedString, Stateful, Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, relative, rgb, size, TaskExt};
 use gpui::MouseButton as GpuiMouseButton;
 use gpui_platform::application;
 
@@ -41,7 +41,18 @@ struct ZentraUi {
     editor: Option<Editor>,
     /// Preview origin x, y and size w, h in pixels, written during prepaint.
     preview_rect: Rc<Cell<[f32; 4]>>,
+    /// Receives keyboard input while a layout is being renamed.
+    focus_handle: FocusHandle,
+    rename: Option<Rename>,
 }
+
+/// Name being typed for the custom layout `id`.
+struct Rename {
+    id: String,
+    text: String,
+}
+
+const MAX_LAYOUT_NAME_CHARS: usize = 40;
 
 /// Zones being edited, plus the in-progress divider drag.
 struct Editor {
@@ -130,6 +141,15 @@ fn button(id: &'static str, label: &'static str, primary: bool) -> Stateful<gpui
         .bg(if primary { rgb(0x2F6FA8) } else { rgb(0x203A54) })
         .hover(|style| style.bg(rgb(0x3B82C4)))
         .child(label)
+}
+
+/// Unique id for a custom layout, based on the current time.
+fn new_layout_id() -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
+    format!("custom-{millis}")
 }
 
 /// Returns (track height, thumb height, maximum scroll distance), all in pixels.
@@ -240,13 +260,7 @@ impl ZentraUi {
             cx.notify();
             return;
         }
-        let id = ed.id.clone().unwrap_or_else(|| {
-            let millis = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or_default();
-            format!("custom-{millis}")
-        });
+        let id = ed.id.clone().unwrap_or_else(new_layout_id);
         let name = self.settings.layouts.iter().find(|l| l.id == id).map(|l| l.name.clone())
             .unwrap_or_else(|| format!("Custom {}", self.settings.layouts.len() + 1));
         let layout = Layout { id: id.clone(), name, monitor: "primary".into(), zones: ed.zones.clone() };
@@ -257,11 +271,8 @@ impl ZentraUi {
             None => next.layouts.push(layout),
         }
         next.active_layout = id.clone();
-        match next.save() {
+        match self.commit(next) {
             Ok(()) => {
-                crate::input::windows::update_settings(next.clone());
-                self.layouts = next.available_layouts();
-                self.settings = next;
                 self.selected = id;
                 self.tab = LayoutTab::Custom;
                 self.editor = None;
@@ -274,6 +285,156 @@ impl ZentraUi {
             }
         }
         cx.notify();
+    }
+
+    /// Persists `next` and applies it live. Only the caller decides what the UI shows afterwards.
+    fn commit(&mut self, next: Settings) -> Result<(), String> {
+        next.save().map_err(|error| error.to_string())?;
+        crate::input::windows::update_settings(next.clone());
+        self.layouts = next.available_layouts();
+        self.settings = next;
+        Ok(())
+    }
+
+    fn set_status(&mut self, result: Result<(), String>, success: &str, failure: &str, cx: &mut Context<Self>) {
+        self.status = match result {
+            Ok(()) => success.into(),
+            Err(error) => format!("{failure}: {error}").into(),
+        };
+        cx.notify();
+    }
+
+    fn duplicate_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = self.layouts.iter().find(|layout| layout.id == self.selected).cloned() else { return };
+        let copy = Layout {
+            id: new_layout_id(),
+            name: format!("{} copy", source.name),
+            monitor: source.monitor,
+            zones: source.zones,
+        };
+        let id = copy.id.clone();
+        let mut next = self.settings.clone();
+        next.layouts.push(copy);
+        let result = self.commit(next);
+        if result.is_ok() {
+            self.selected = id;
+            self.tab = LayoutTab::Custom;
+        }
+        self.set_status(result, "Layout duplicated.", "Could not duplicate layout", cx);
+    }
+
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let id = self.selected.clone();
+        if !self.settings.layouts.iter().any(|layout| layout.id == id) { return }
+        let mut next = self.settings.clone();
+        next.layouts.retain(|layout| layout.id != id);
+        if next.active_layout == id {
+            next.active_layout = Settings::default().active_layout;
+        }
+        let result = self.commit(next);
+        if result.is_ok() {
+            self.rename = None;
+            self.selected = self.settings.active_layout.clone();
+            self.tab = LayoutTab::Default;
+        }
+        self.set_status(result, "Layout deleted.", "Could not delete layout", cx);
+    }
+
+    /// Makes the default layout active again. Custom layouts are kept.
+    fn restore_defaults(&mut self, cx: &mut Context<Self>) {
+        let mut next = self.settings.clone();
+        next.active_layout = Settings::default().active_layout;
+        let result = self.commit(next);
+        if result.is_ok() {
+            self.selected = self.settings.active_layout.clone();
+            self.tab = LayoutTab::Default;
+        }
+        self.set_status(result, "Default layout restored and applied.", "Could not restore defaults", cx);
+    }
+
+    fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(layout) = self.settings.layouts.iter().find(|layout| layout.id == self.selected) else { return };
+        self.rename = Some(Rename { id: layout.id.clone(), text: layout.name.clone() });
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn rename_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(rename) = self.rename.as_mut() else { return };
+        let keystroke = &event.keystroke;
+        if keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform {
+            return;
+        }
+        match keystroke.key.as_str() {
+            "enter" => self.commit_rename(cx),
+            "escape" => self.rename = None,
+            "backspace" => {
+                rename.text.pop();
+            }
+            _ => {
+                if let Some(text) = keystroke.key_char.as_ref() {
+                    if !text.chars().any(char::is_control)
+                        && rename.text.chars().count() + text.chars().count() <= MAX_LAYOUT_NAME_CHARS
+                    {
+                        rename.text.push_str(text);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(rename) = self.rename.take() else { return };
+        let name = rename.text.trim().to_string();
+        if name.is_empty() {
+            self.rename = Some(rename);
+            self.status = "Layout name cannot be empty.".into();
+            cx.notify();
+            return;
+        }
+        let mut next = self.settings.clone();
+        if let Some(layout) = next.layouts.iter_mut().find(|layout| layout.id == rename.id) {
+            layout.name = name;
+        }
+        let result = self.commit(next);
+        self.set_status(result, "Layout renamed.", "Could not rename layout", cx);
+    }
+
+    fn import_layouts_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = rfd::FileDialog::new().add_filter("TOML", &["toml"]).pick_file() else { return };
+        let imported = std::fs::read_to_string(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| crate::zones::layout::import_layouts(&text));
+        let imported = match imported {
+            Ok(layouts) => layouts,
+            Err(error) => return self.set_status(Err(error), "", "Import failed", cx),
+        };
+        let count = imported.len();
+        let base = new_layout_id();
+        let mut next = self.settings.clone();
+        // Fresh ids so an import never overwrites an existing layout.
+        for (index, mut layout) in imported.into_iter().enumerate() {
+            layout.id = format!("{base}-{index}");
+            next.layouts.push(layout);
+        }
+        let result = self.commit(next);
+        self.set_status(result, &format!("Imported {count} layout(s)."), "Could not save imported layouts", cx);
+    }
+
+    fn export_layouts_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.settings.layouts.is_empty() {
+            self.status = "No custom layouts to export.".into();
+            cx.notify();
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("TOML", &["toml"])
+            .set_file_name("zentra-layouts.toml")
+            .save_file() else { return };
+        let result = crate::zones::layout::export_layouts(&self.settings.layouts)
+            .and_then(|text| std::fs::write(&path, text).map_err(|error| error.to_string()));
+        self.set_status(result, "Layouts exported.", "Export failed", cx);
     }
 
     fn select(&mut self, id: String, cx: &mut Context<Self>) {
@@ -433,11 +594,37 @@ impl Render for ZentraUi {
 
         let selected_is_custom = custom_ids.contains(&self.selected);
         let selected_id = self.selected.clone();
-        let actions = (!editing && tab == LayoutTab::Custom).then(|| div().flex().gap_2()
-            .child(button("layout-new", "New custom layout", false)
-                .on_click(cx.listener(|this, _, _, cx| this.open_editor(None, cx))))
-            .children(selected_is_custom.then(|| button("layout-edit", "Edit selected layout", false)
-                .on_click(cx.listener(move |this, _, _, cx| this.open_editor(Some(selected_id.clone()), cx))))));
+        let actions = (!editing).then(|| div().flex().flex_wrap().gap_2()
+            .children((tab == LayoutTab::Custom).then(|| button("layout-new", "New custom layout", false)
+                .on_click(cx.listener(|this, _, _, cx| this.open_editor(None, cx)))))
+            .children((tab == LayoutTab::Custom && selected_is_custom).then(|| button("layout-edit", "Edit selected layout", false)
+                .on_click(cx.listener(move |this, _, _, cx| this.open_editor(Some(selected_id.clone()), cx)))))
+            .child(button("layout-duplicate", "Duplicate", false)
+                .on_click(cx.listener(|this, _, _, cx| this.duplicate_selected(cx))))
+            .children(selected_is_custom.then(|| button("layout-rename", "Rename", false)
+                .on_click(cx.listener(|this, _, window, cx| this.start_rename(window, cx)))))
+            .children(selected_is_custom.then(|| button("layout-delete", "Delete", false)
+                .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx)))))
+            .child(button("layouts-restore", "Restore default", false)
+                .on_click(cx.listener(|this, _, _, cx| this.restore_defaults(cx))))
+            .child(button("layouts-import", "Import", false)
+                .on_click(cx.listener(|this, _, _, cx| this.import_layouts_dialog(cx))))
+            .child(button("layouts-export", "Export", false)
+                .on_click(cx.listener(|this, _, _, cx| this.export_layouts_dialog(cx)))));
+
+        let rename_panel = self.rename.as_ref().filter(|_| !editing).map(|rename| {
+            div().id("rename-input").track_focus(&self.focus_handle)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.rename_key(event, cx)))
+                .rounded_md().bg(rgb(0x172638)).p_3().border_1().border_color(rgb(0x4FA3E0))
+                .flex().flex_col().gap_2()
+                .child(div().text_sm().child(format!("{}|", rename.text)))
+                .child(div().text_xs().text_color(rgb(0x91A3B8)).child("Type a name. Enter saves, Escape cancels."))
+                .child(div().flex().gap_2()
+                    .child(button("rename-save", "Save name", true)
+                        .on_click(cx.listener(|this, _, _, cx| this.commit_rename(cx))))
+                    .child(button("rename-cancel", "Cancel", false)
+                        .on_click(cx.listener(|this, _, _, cx| { this.rename = None; cx.notify(); }))))
+        });
 
         let dirty = self.selected != self.settings.active_layout;
         let active_name = self.layouts.iter().find(|layout| layout.id == self.settings.active_layout)
@@ -493,6 +680,7 @@ impl Render for ZentraUi {
                     .on_click(cx.listener(|this, _, _, cx| this.set_tab(LayoutTab::Custom, cx)))))
             .children((!editing).then(|| div().flex().flex_wrap().gap_2().children(buttons)))
             .children(actions)
+            .children(rename_panel)
             .children(editor_panel)
             .children((tab == LayoutTab::Custom && custom_ids.is_empty() && !editing)
                 .then(|| div().text_sm().text_color(rgb(0x91A3B8)).child("No custom layouts yet.")))
@@ -535,11 +723,11 @@ pub fn run(settings: Settings, config_path: String) {
         cx.open_window(WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
-        }, move |_, cx| cx.new(|_| ZentraUi {
+        }, move |_, cx| cx.new(|cx| ZentraUi {
             settings: settings.clone(), layouts: layouts.clone(), gesture: gesture.clone(),
             config_path: config_path.clone(), selected: selected.clone(), tab: LayoutTab::Default, status: "".into(),
             scroll: ScrollHandle::new(), thumb_drag: None, smooth_target: None, smooth_running: false, smooth_last_step: None,
-            editor: None, preview_rect: Rc::new(Cell::new([0.0; 4])),
+            editor: None, preview_rect: Rc::new(Cell::new([0.0; 4])), focus_handle: cx.focus_handle(), rename: None,
         })).detach_and_log_err(cx);
         cx.activate(true);
     });

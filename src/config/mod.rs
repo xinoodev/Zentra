@@ -85,10 +85,17 @@ impl Settings {
         }
         let content = fs::read_to_string(&path)
             .map_err(|error| ZentraError::Config(format!("could not read {}: {error}", path.display())))?;
-        let settings = Self::from_toml(&content)
-            .map_err(|error| ZentraError::Config(format!("invalid settings file: {error}")))?;
-        settings.validate()?;
-        Ok(settings)
+        match Self::from_toml(&content)
+            .map_err(|error| ZentraError::Config(format!("invalid settings file: {error}")))
+            .and_then(|settings| settings.validate().map(|()| settings))
+        {
+            Ok(settings) => Ok(settings),
+            Err(error) => {
+                // Keep a copy of the unreadable file so the user's layouts are not lost.
+                let _ = fs::copy(&path, path.with_extension("toml.bak"));
+                Err(error)
+            }
+        }
     }
 
     pub fn save(&self) -> ZentraResult<()> {

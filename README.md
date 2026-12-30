@@ -52,6 +52,7 @@ The GPUI application owns the visible settings window. The low-level mouse hook 
 - A gesture that remains a click (without dragging) does not snap the window. Releasing an active drag outside every zone leaves the window at its free-form position rather than snapping it to the last or nearest zone.
 - GPUI window showing the current gesture, a layout picker with Default and Custom tabs and a preview of the selected layout, a "Save settings" button that writes the selected layout to the settings file, and the settings-file path.
 - Custom layout editor in the Custom tab: create a layout from scratch, split zones left/right or top/bottom, remove zones, resize zones and drag dividers. Layouts must tile the screen without overlaps or gaps; "Save layout" stores the layout and applies it immediately.
+- Layout management: duplicate any layout, rename or delete custom layouts, restore the default layout as active, and import or export custom layouts as a TOML file (imports are validated before anything is saved). If the settings file cannot be parsed or validated, it is copied to `config.toml.bak` before the error is reported.
 - Unit tests for geometry, layout interaction, layout editing and settings serialization.
 
 ## Not implemented yet
