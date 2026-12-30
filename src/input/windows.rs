@@ -1,4 +1,4 @@
-use std::{sync::{mpsc, Mutex, OnceLock}, thread};
+use std::{sync::{mpsc, Arc, Mutex, OnceLock, RwLock}, thread};
 
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
@@ -36,11 +36,22 @@ struct ActiveDrag {
 
 const DRAG_START_THRESHOLD: i32 = 3;
 
-static SETTINGS: OnceLock<Settings> = OnceLock::new();
+static SETTINGS: RwLock<Option<Arc<Settings>>> = RwLock::new(None);
 static DRAG: OnceLock<Mutex<Option<ActiveDrag>>> = OnceLock::new();
 
+fn current_settings() -> Option<Arc<Settings>> {
+    SETTINGS.read().ok()?.clone()
+}
+
+/// Replaces the settings used by the hook, so saved changes apply without a restart.
+pub fn update_settings(settings: Settings) {
+    if let Ok(mut guard) = SETTINGS.write() {
+        *guard = Some(Arc::new(settings));
+    }
+}
+
 pub fn start(settings: Settings) {
-    let _ = SETTINGS.set(settings);
+    update_settings(settings);
     thread::Builder::new().name("zentra-input-hook".into()).spawn(hook_thread)
         .expect("failed to start Zentra input thread");
 }
@@ -79,7 +90,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code < 0 {
         return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
     }
-    let Some(settings) = SETTINGS.get() else {
+    let Some(settings) = current_settings() else {
         return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
     };
     let event = wparam.0 as u32;
@@ -100,11 +111,11 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     // Movement itself is handled by Windows' native caption drag, so moves and
     // the button-up are observed here but never consumed.
     if event == WM_MOUSEMOVE {
-        update_drag_pointer(x, y, settings);
+        update_drag_pointer(x, y, &settings);
     }
 
     if is_button_up(event, button) {
-        finish_drag(x, y, settings);
+        finish_drag(x, y, &settings);
     }
 
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)

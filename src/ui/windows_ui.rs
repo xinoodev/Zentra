@@ -26,6 +26,7 @@ impl ZentraUi {
         next.active_layout = self.selected.clone();
         self.status = match next.save() {
             Ok(()) => {
+                crate::input::windows::update_settings(next.clone());
                 self.settings = next;
                 "Settings saved.".into()
             }
@@ -40,9 +41,11 @@ impl Render for ZentraUi {
         let buttons = self.layouts.iter().map(|layout| {
             let id = layout.id.clone();
             let active = layout.id == self.selected;
+            let (base, hover) = if active { (0x2F6FA8, 0x3B82C4) } else { (0x203A54, 0x2C4D6B) };
             div().id(format!("layout-{}", layout.id))
-                .rounded_md().px_3().py_2().text_sm()
-                .bg(if active { rgb(0x2F6FA8) } else { rgb(0x203A54) })
+                .rounded_md().px_3().py_2().text_sm().cursor_pointer()
+                .bg(rgb(base))
+                .hover(|style| style.bg(rgb(hover)))
                 .child(layout.name.clone())
                 .on_click(cx.listener(move |this, _, _, cx| this.select(id.clone(), cx)))
         }).collect::<Vec<_>>();
@@ -81,8 +84,9 @@ impl Render for ZentraUi {
             .children(preview)
             .child(div().flex().items_center().gap_3()
                 .child(div().id("save-settings")
-                    .rounded_md().px_4().py_2().text_sm()
+                    .rounded_md().px_4().py_2().text_sm().cursor_pointer()
                     .bg(if dirty { rgb(0x2F6FA8) } else { rgb(0x203A54) })
+                    .hover(|style| style.bg(rgb(0x3B82C4)))
                     .child("Save settings")
                     .on_click(cx.listener(|this, _, _, cx| this.save(cx))))
                 .child(div().text_sm().text_color(rgb(0x91A3B8)).child(feedback)))
