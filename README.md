@@ -50,14 +50,14 @@ The GPUI application owns the visible settings window. The low-level mouse hook 
 - Non-resizable windows keep their size and are centred in the selected zone. Resizable windows are fitted to the zone and clamped inside the work area, so minimum sizes enforced by the application cannot push them off-screen.
 - If the dragged window is closed, minimized or maximized during a drag, the drag is abandoned without snapping. A new gesture clears any leftover drag state first.
 - A gesture that remains a click (without dragging) does not snap the window. Releasing an active drag outside every zone leaves the window at its free-form position rather than snapping it to the last or nearest zone.
-- GPUI window showing the current gesture, active layout and settings-file path.
+- GPUI window showing the current gesture, a layout picker with a preview of every predefined and user layout, a "Save settings" button that writes the selected layout to the settings file, and the settings-file path.
 - Unit tests for geometry, layout interaction and settings serialization.
 
 ## Not implemented yet
 
 The following work remains:
 
-- Interactive GPUI controls for changing and saving the gesture, overlay opacity and active layout. The settings schema and persistence layer are in place, but the current GPUI window is informational.
+- Interactive GPUI controls for changing and saving the gesture and overlay opacity. Layout selection and saving are already available in the GPUI window.
 - Startup-with-Windows registration, tray integration and a polished background/minimize lifecycle.
 - Full DPI-awareness validation, multi-monitor edge-case testing and broad application compatibility testing. Elevated windows are skipped rather than moved.
 - Windows build and runtime verification on a machine with the MSVC toolchain and Windows SDK.
