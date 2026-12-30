@@ -115,7 +115,7 @@ pub fn run(settings: Settings, config_path: String) {
     let selected = settings.active_layout.clone();
     let config_path: SharedString = config_path.into();
     application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(760.0), px(640.0)), cx);
+        let bounds = Bounds::centered(None, size(px(740.0), px(810.0)), cx);
         cx.open_window(WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
