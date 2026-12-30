@@ -52,6 +52,7 @@ impl Layout {
                 )));
             }
         }
+        crate::zones::editor::validate_tiling(&self.zones).map_err(ZentraError::InvalidLayout)?;
         Ok(())
     }
 }

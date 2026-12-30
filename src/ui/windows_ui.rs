@@ -1,13 +1,20 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::{App, Bounds, Context, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, ScrollEvent, ScrollHandle, SharedString, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, relative, rgb, size, TaskExt};
+use gpui::{App, Bounds, Context, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Point, Render, ScrollEvent, ScrollHandle, SharedString, Stateful, Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, relative, rgb, size, TaskExt};
 use gpui::MouseButton as GpuiMouseButton;
 use gpui_platform::application;
 
 use crate::config::{Modifier, MouseButton, Settings};
+use crate::geometry::NormalizedRect;
+use crate::zones::editor::{self, SplitAxis};
 use crate::zones::layout::Layout;
 
 const SCROLLBAR_MIN_THUMB: f32 = 32.0;
+/// Distance (normalized) within which the pointer grabs a divider.
+const DIVIDER_GRAB_TOLERANCE: f32 = 0.02;
+const RESIZE_STEP: f32 = 0.05;
 const SMOOTH_SCROLL_FRAME: Duration = Duration::from_millis(8);
 /// Time constant (ms) of the exponential ease: roughly 63% of the distance is covered after this time.
 const SMOOTH_SCROLL_TIME_CONSTANT_MS: f32 = 60.0;
@@ -30,8 +37,100 @@ struct ZentraUi {
     smooth_target: Option<f32>,
     smooth_running: bool,
     smooth_last_step: Option<Instant>,
+    /// Layout being created or edited; `None` when not in editing mode.
+    editor: Option<Editor>,
+    /// Preview origin x, y and size w, h in pixels, written during prepaint.
+    preview_rect: Rc<Cell<[f32; 4]>>,
 }
 
+/// Zones being edited, plus the in-progress divider drag.
+struct Editor {
+    /// `None` for a new layout; otherwise the id of the custom layout being edited.
+    id: Option<String>,
+    zones: Vec<NormalizedRect>,
+    selected: Option<usize>,
+    drag: Option<DividerDrag>,
+    error: Option<String>,
+}
+
+/// A divider being dragged; `base` is the zone list at drag start so moves are not cumulative.
+struct DividerDrag {
+    axis: SplitAxis,
+    position: f32,
+    base: Vec<NormalizedRect>,
+}
+
+#[derive(Clone, Copy)]
+enum EditAction {
+    Split(SplitAxis),
+    Remove,
+    /// Resizes the selected zone along x (`horizontal`) or y by `delta`.
+    Resize { horizontal: bool, delta: f32 },
+    Save,
+    Cancel,
+}
+
+impl Editor {
+    fn new(id: Option<String>, zones: Vec<NormalizedRect>) -> Self {
+        Self { id, zones, selected: Some(0), drag: None, error: None }
+    }
+
+    /// Replaces the zones only if the result still tiles the area; otherwise keeps the previous zones.
+    fn replace(&mut self, result: Result<Vec<NormalizedRect>, String>) {
+        match result.and_then(|zones| editor::validate_tiling(&zones).map(|_| zones)) {
+            Ok(zones) => {
+                self.zones = zones;
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn apply(&mut self, action: EditAction) {
+        let Some(index) = self.selected.filter(|index| *index < self.zones.len()) else {
+            self.error = Some("select a zone first".into());
+            return;
+        };
+        match action {
+            EditAction::Split(axis) => {
+                let result = editor::split(&self.zones, index, axis, 0.5);
+                self.replace(result);
+            }
+            EditAction::Remove => {
+                let result = editor::remove(&self.zones, index);
+                let ok = result.is_ok();
+                self.replace(result);
+                if ok {
+                    self.selected = Some(index.min(self.zones.len() - 1));
+                }
+            }
+            EditAction::Resize { horizontal, delta } => {
+                let zone = self.zones[index];
+                let (axis, near, far) = if horizontal {
+                    (SplitAxis::LeftRight, zone.x, zone.x + zone.width)
+                } else {
+                    (SplitAxis::TopBottom, zone.y, zone.y + zone.height)
+                };
+                // Move the trailing edge when it is internal; otherwise move the leading edge.
+                let zones = if far < 1.0 - 1e-4 {
+                    editor::move_divider(&self.zones, axis, far, far + delta)
+                } else {
+                    editor::move_divider(&self.zones, axis, near, near - delta)
+                };
+                self.replace(Ok(zones));
+            }
+            EditAction::Save | EditAction::Cancel => {}
+        }
+    }
+}
+
+fn button(id: &'static str, label: &'static str, primary: bool) -> Stateful<gpui::Div> {
+    div().id(id)
+        .rounded_md().px_3().py_2().text_sm().cursor_pointer()
+        .bg(if primary { rgb(0x2F6FA8) } else { rgb(0x203A54) })
+        .hover(|style| style.bg(rgb(0x3B82C4)))
+        .child(label)
+}
 
 /// Returns (track height, thumb height, maximum scroll distance), all in pixels.
 fn scroll_metrics(scroll: &ScrollHandle) -> (f32, f32, f32) {
@@ -55,6 +154,125 @@ enum LayoutTab {
 impl ZentraUi {
     fn set_tab(&mut self, tab: LayoutTab, cx: &mut Context<Self>) {
         self.tab = tab;
+        self.editor = None;
+        cx.notify();
+    }
+
+    fn to_normalized(&self, position: Point<gpui::Pixels>) -> Option<(f32, f32)> {
+        let [x, y, w, h] = self.preview_rect.get();
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        Some(((f32::from(position.x) - x) / w, (f32::from(position.y) - y) / h))
+    }
+
+    /// Selects the zone under the pointer, or starts dragging the divider under it.
+    fn preview_down(&mut self, position: Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let Some((nx, ny)) = self.to_normalized(position) else { return };
+        let Some(ed) = self.editor.as_mut() else { return };
+        let divider = editor::dividers(&ed.zones).into_iter().find(|d| match d.axis {
+            SplitAxis::LeftRight => (d.position - nx).abs() < DIVIDER_GRAB_TOLERANCE && ny >= d.start && ny <= d.end,
+            SplitAxis::TopBottom => (d.position - ny).abs() < DIVIDER_GRAB_TOLERANCE && nx >= d.start && nx <= d.end,
+        });
+        if let Some(d) = divider {
+            ed.drag = Some(DividerDrag { axis: d.axis, position: d.position, base: ed.zones.clone() });
+        } else {
+            ed.selected = ed.zones.iter().position(|z| {
+                nx >= z.x && nx <= z.x + z.width && ny >= z.y && ny <= z.y + z.height
+            });
+        }
+        cx.notify();
+    }
+
+    fn pointer_move(&mut self, position: Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        self.drag_thumb(f32::from(position.y), cx);
+        let Some((nx, ny)) = self.to_normalized(position) else { return };
+        let Some(ed) = self.editor.as_mut() else { return };
+        let Some(drag) = ed.drag.as_ref() else { return };
+        let target = if drag.axis == SplitAxis::LeftRight { nx } else { ny };
+        let zones = editor::move_divider(&drag.base, drag.axis, drag.position, target);
+        // Clamping keeps the layout valid; this guards against edges that do not line up exactly.
+        if editor::validate_tiling(&zones).is_ok() {
+            ed.zones = zones;
+        }
+        cx.notify();
+    }
+
+    fn pointer_up(&mut self, cx: &mut Context<Self>) {
+        self.thumb_drag = None;
+        if let Some(ed) = self.editor.as_mut() {
+            ed.drag = None;
+        }
+        cx.notify();
+    }
+
+    fn open_editor(&mut self, existing: Option<String>, cx: &mut Context<Self>) {
+        self.editor = Some(match existing {
+            Some(id) => {
+                let zones = self.settings.layouts.iter().find(|l| l.id == id).map(|l| l.zones.clone()).unwrap_or_default();
+                Editor::new(Some(id), zones)
+            }
+            None => Editor::new(None, vec![NormalizedRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }]),
+        });
+        cx.notify();
+    }
+
+    fn edit_action(&mut self, action: EditAction, cx: &mut Context<Self>) {
+        match action {
+            EditAction::Save => self.save_layout(cx),
+            EditAction::Cancel => {
+                self.editor = None;
+                cx.notify();
+            }
+            other => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.apply(other);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn save_layout(&mut self, cx: &mut Context<Self>) {
+        let Some(ed) = self.editor.as_mut() else { return };
+        if let Err(error) = editor::validate_tiling(&ed.zones) {
+            ed.error = Some(error);
+            cx.notify();
+            return;
+        }
+        let id = ed.id.clone().unwrap_or_else(|| {
+            let millis = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or_default();
+            format!("custom-{millis}")
+        });
+        let name = self.settings.layouts.iter().find(|l| l.id == id).map(|l| l.name.clone())
+            .unwrap_or_else(|| format!("Custom {}", self.settings.layouts.len() + 1));
+        let layout = Layout { id: id.clone(), name, monitor: "primary".into(), zones: ed.zones.clone() };
+
+        let mut next = self.settings.clone();
+        match next.layouts.iter_mut().find(|l| l.id == id) {
+            Some(slot) => *slot = layout,
+            None => next.layouts.push(layout),
+        }
+        next.active_layout = id.clone();
+        match next.save() {
+            Ok(()) => {
+                crate::input::windows::update_settings(next.clone());
+                self.layouts = next.available_layouts();
+                self.settings = next;
+                self.selected = id;
+                self.tab = LayoutTab::Custom;
+                self.editor = None;
+                self.status = "Layout saved and applied.".into();
+            }
+            Err(error) => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.error = Some(format!("Could not save layout: {error}"));
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -153,19 +371,73 @@ impl Render for ZentraUi {
                 .on_click(cx.listener(move |this, _, _, cx| this.select(id.clone(), cx)))
         }).collect::<Vec<_>>();
 
-        let preview = self.layouts.iter().find(|layout| layout.id == self.selected)
-            .or_else(|| self.layouts.first())
-            .map(|layout| {
-                let zones = layout.zones.iter().enumerate().map(|(index, zone)| {
-                    div().absolute()
-                        .left(relative(zone.x)).top(relative(zone.y))
-                        .w(relative(zone.width)).h(relative(zone.height))
-                        .p_1().border_1().border_color(rgb(0x3B526D)).bg(rgb(0x172638))
-                        .rounded_md().flex().items_center().justify_center()
-                        .text_color(rgb(0xE8F0FA)).child(format!("{:02}", index + 1))
-                }).collect::<Vec<_>>();
-                div().relative().flex_shrink_0().w_full().h(px(200.0)).rounded_lg().bg(rgb(0x0A111B)).children(zones)
-            });
+        let editing = self.editor.is_some();
+        let preview_rect = self.preview_rect.clone();
+        let shown: Option<(Vec<NormalizedRect>, Option<usize>)> = match self.editor.as_ref() {
+            Some(ed) => Some((ed.zones.clone(), ed.selected)),
+            None => self.layouts.iter().find(|layout| layout.id == self.selected)
+                .or_else(|| self.layouts.first())
+                .map(|layout| (layout.zones.clone(), None)),
+        };
+        let preview = shown.map(|(zones, selected)| {
+            let zone_views = zones.iter().enumerate().map(|(index, zone)| {
+                let highlighted = selected == Some(index);
+                div().absolute()
+                    .left(relative(zone.x)).top(relative(zone.y))
+                    .w(relative(zone.width)).h(relative(zone.height))
+                    .p_1().border_1().border_color(rgb(if highlighted { 0x4FA3E0 } else { 0x3B526D })).bg(rgb(0x172638))
+                    .rounded_md().flex().items_center().justify_center()
+                    .text_color(rgb(0xE8F0FA)).child(format!("{:02}", index + 1))
+            }).collect::<Vec<_>>();
+            div().relative().flex_shrink_0().w_full().h(px(200.0)).rounded_lg().bg(rgb(0x0A111B))
+                .on_mouse_down(GpuiMouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| this.preview_down(event.position, cx)))
+                .child(canvas(
+                    move |bounds, _, _| preview_rect.set([
+                        f32::from(bounds.origin.x), f32::from(bounds.origin.y),
+                        f32::from(bounds.size.width), f32::from(bounds.size.height),
+                    ]),
+                    |_, _, _, _| {},
+                ).absolute().size_full())
+                .children(zone_views)
+        });
+
+        let editor_panel = self.editor.as_ref().map(|ed| {
+            let title = if ed.id.is_some() { "Editing custom layout" } else { "New custom layout" };
+            let error = ed.error.clone();
+            div().rounded_md().bg(rgb(0x172638)).p_3().flex().flex_col().gap_2()
+                .child(div().text_sm().child(title))
+                .child(div().text_xs().text_color(rgb(0x91A3B8))
+                    .child("Click a zone to select it. Drag a divider to move it."))
+                .child(div().flex().flex_wrap().gap_2()
+                    .child(button("split-lr", "Split left/right", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.edit_action(EditAction::Split(SplitAxis::LeftRight), cx))))
+                    .child(button("split-tb", "Split top/bottom", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.edit_action(EditAction::Split(SplitAxis::TopBottom), cx))))
+                    .child(button("zone-remove", "Remove zone", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.edit_action(EditAction::Remove, cx))))
+                    .child(button("zone-wider", "Wider", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.edit_action(EditAction::Resize { horizontal: true, delta: RESIZE_STEP }, cx))))
+                    .child(button("zone-narrower", "Narrower", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.edit_action(EditAction::Resize { horizontal: true, delta: -RESIZE_STEP }, cx))))
+                    .child(button("zone-taller", "Taller", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.edit_action(EditAction::Resize { horizontal: false, delta: RESIZE_STEP }, cx))))
+                    .child(button("zone-shorter", "Shorter", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.edit_action(EditAction::Resize { horizontal: false, delta: -RESIZE_STEP }, cx)))))
+                .child(div().flex().gap_2()
+                    .child(button("layout-save", "Save layout", true)
+                        .on_click(cx.listener(|this, _, _, cx| this.edit_action(EditAction::Save, cx))))
+                    .child(button("layout-cancel", "Cancel", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.edit_action(EditAction::Cancel, cx)))))
+                .children(error.map(|error| div().text_sm().text_color(rgb(0xF2A65A)).child(error)))
+        });
+
+        let selected_is_custom = custom_ids.contains(&self.selected);
+        let selected_id = self.selected.clone();
+        let actions = (!editing && tab == LayoutTab::Custom).then(|| div().flex().gap_2()
+            .child(button("layout-new", "New custom layout", false)
+                .on_click(cx.listener(|this, _, _, cx| this.open_editor(None, cx))))
+            .children(selected_is_custom.then(|| button("layout-edit", "Edit selected layout", false)
+                .on_click(cx.listener(move |this, _, _, cx| this.open_editor(Some(selected_id.clone()), cx))))));
 
         let dirty = self.selected != self.settings.active_layout;
         let active_name = self.layouts.iter().find(|layout| layout.id == self.settings.active_layout)
@@ -188,11 +460,8 @@ impl Render for ZentraUi {
                 }))));
 
         div().relative().size_full().bg(rgb(0x0D1520)).text_color(rgb(0xE8F0FA))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.drag_thumb(f32::from(event.position.y), cx)))
-            .on_mouse_up(GpuiMouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                this.thumb_drag = None;
-                cx.notify();
-            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.pointer_move(event.position, cx)))
+            .on_mouse_up(GpuiMouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.pointer_up(cx)))
             .child(div().id("root").size_full().overflow_hidden().track_scroll(&self.scroll)
                 .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                     let delta_y = f32::from(event.delta.pixel_delta(px(WHEEL_LINE_HEIGHT)).y);
@@ -222,8 +491,10 @@ impl Render for ZentraUi {
                     .hover(|style| style.bg(rgb(0x3B82C4)))
                     .child("Custom")
                     .on_click(cx.listener(|this, _, _, cx| this.set_tab(LayoutTab::Custom, cx)))))
-            .child(div().flex().flex_wrap().gap_2().children(buttons))
-            .children((tab == LayoutTab::Custom && custom_ids.is_empty())
+            .children((!editing).then(|| div().flex().flex_wrap().gap_2().children(buttons)))
+            .children(actions)
+            .children(editor_panel)
+            .children((tab == LayoutTab::Custom && custom_ids.is_empty() && !editing)
                 .then(|| div().text_sm().text_color(rgb(0x91A3B8)).child("No custom layouts yet.")))
             .children(preview)
             .child(div().flex().items_center().gap_3()
@@ -268,6 +539,7 @@ pub fn run(settings: Settings, config_path: String) {
             settings: settings.clone(), layouts: layouts.clone(), gesture: gesture.clone(),
             config_path: config_path.clone(), selected: selected.clone(), tab: LayoutTab::Default, status: "".into(),
             scroll: ScrollHandle::new(), thumb_drag: None, smooth_target: None, smooth_running: false, smooth_last_step: None,
+            editor: None, preview_rect: Rc::new(Cell::new([0.0; 4])),
         })).detach_and_log_err(cx);
         cx.activate(true);
     });

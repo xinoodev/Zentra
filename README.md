@@ -51,7 +51,8 @@ The GPUI application owns the visible settings window. The low-level mouse hook 
 - If the dragged window is closed, minimized or maximized during a drag, the drag is abandoned without snapping. A new gesture clears any leftover drag state first.
 - A gesture that remains a click (without dragging) does not snap the window. Releasing an active drag outside every zone leaves the window at its free-form position rather than snapping it to the last or nearest zone.
 - GPUI window showing the current gesture, a layout picker with Default and Custom tabs and a preview of the selected layout, a "Save settings" button that writes the selected layout to the settings file, and the settings-file path.
-- Unit tests for geometry, layout interaction and settings serialization.
+- Custom layout editor in the Custom tab: create a layout from scratch, split zones left/right or top/bottom, remove zones, resize zones and drag dividers. Layouts must tile the screen without overlaps or gaps; "Save layout" stores the layout and applies it immediately.
+- Unit tests for geometry, layout interaction, layout editing and settings serialization.
 
 ## Not implemented yet
 
