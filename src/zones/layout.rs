@@ -57,42 +57,30 @@ impl Layout {
     }
 }
 
-/// Maximum number of layouts accepted from a single import file.
-pub const MAX_IMPORTED_LAYOUTS: usize = 100;
-
+/// A single exported layout. `deny_unknown_fields` plus the required `layout` table keep whole
+/// settings files (which also contain `layouts`) from being accepted as a layout file.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LayoutFile {
-    #[serde(default)]
-    layouts: Vec<Layout>,
+    layout: Layout,
 }
 
-/// Serializes layouts into a TOML document that `import_layouts` can read back.
-pub fn export_layouts(layouts: &[Layout]) -> Result<String, String> {
-    let file = LayoutFile { layouts: layouts.to_vec() };
+/// Serializes one layout into a TOML document that `import_layout` can read back.
+pub fn export_layout(layout: &Layout) -> Result<String, String> {
+    let file = LayoutFile { layout: layout.clone() };
     toml::to_string_pretty(&file).map_err(|error| error.to_string())
 }
 
-/// Parses and validates a TOML layout document. Nothing is returned unless every layout is valid.
-pub fn import_layouts(input: &str) -> Result<Vec<Layout>, String> {
-    let file: LayoutFile = toml::from_str(input).map_err(|error| format!("invalid layout file: {error}"))?;
-    if file.layouts.is_empty() {
-        return Err("the file does not contain any layouts".into());
+/// Parses and validates a single-layout TOML document.
+pub fn import_layout(input: &str) -> Result<Layout, String> {
+    let file: LayoutFile = toml::from_str(input).map_err(|error| format!("not a Zentra layout file: {error}"))?;
+    let mut layout = file.layout;
+    layout.name = layout.name.trim().to_string();
+    if layout.name.is_empty() {
+        return Err("the layout has no name".into());
     }
-    if file.layouts.len() > MAX_IMPORTED_LAYOUTS {
-        return Err(format!("a layout file can contain at most {MAX_IMPORTED_LAYOUTS} layouts"));
-    }
-    file.layouts
-        .into_iter()
-        .enumerate()
-        .map(|(index, mut layout)| {
-            layout.name = layout.name.trim().to_string();
-            if layout.name.is_empty() {
-                return Err(format!("layout {} has no name", index + 1));
-            }
-            layout.validate().map_err(|error| format!("layout '{}': {error}", layout.name))?;
-            Ok(layout)
-        })
-        .collect()
+    layout.validate().map_err(|error| format!("layout '{}': {error}", layout.name))?;
+    Ok(layout)
 }
 
 #[cfg(test)]
@@ -100,33 +88,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exported_layouts_round_trip_through_import() {
-        let layouts = Layout::predefined();
-        let text = export_layouts(&layouts).unwrap();
-        let imported = import_layouts(&text).unwrap();
-        assert_eq!(imported.len(), layouts.len());
-        assert_eq!(imported[0].id, layouts[0].id);
+    fn exported_layout_round_trips_through_import() {
+        let layout = &Layout::predefined()[0];
+        let imported = import_layout(&export_layout(layout).unwrap()).unwrap();
+        assert_eq!(imported.name, layout.name);
+        assert_eq!(imported.zones.len(), layout.zones.len());
     }
 
     #[test]
-    fn import_rejects_empty_and_overlapping_files() {
-        assert!(import_layouts("layouts = []").is_err());
+    fn import_rejects_overlapping_zones_and_settings_files() {
         let overlapping = r#"
-            [[layouts]]
+            [layout]
             id = "bad"
             name = "Bad"
-            [[layouts.zones]]
+            [[layout.zones]]
             x = 0.0
             y = 0.0
             width = 0.6
             height = 1.0
-            [[layouts.zones]]
+            [[layout.zones]]
             x = 0.5
             y = 0.0
             width = 0.5
             height = 1.0
         "#;
-        assert!(import_layouts(overlapping).is_err());
+        assert!(import_layout(overlapping).is_err());
+        assert!(import_layout("schema_version = 1\nlayouts = []").is_err());
     }
 
     #[test]
