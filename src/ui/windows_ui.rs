@@ -1,8 +1,18 @@
-use gpui::{App, Bounds, Context, Render, SharedString, Window, WindowBounds, WindowOptions, div, prelude::*, px, relative, rgb, size, TaskExt};
+use std::time::{Duration, Instant};
+
+use gpui::{App, Bounds, Context, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, ScrollEvent, ScrollHandle, SharedString, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, relative, rgb, size, TaskExt};
+use gpui::MouseButton as GpuiMouseButton;
 use gpui_platform::application;
 
 use crate::config::{Modifier, MouseButton, Settings};
 use crate::zones::layout::Layout;
+
+const SCROLLBAR_MIN_THUMB: f32 = 32.0;
+const SMOOTH_SCROLL_FRAME: Duration = Duration::from_millis(8);
+/// Time constant (ms) of the exponential ease: roughly 63% of the distance is covered after this time.
+const SMOOTH_SCROLL_TIME_CONSTANT_MS: f32 = 60.0;
+/// Pixels per wheel line when the device reports lines instead of pixels.
+const WHEEL_LINE_HEIGHT: f32 = 40.0;
 
 struct ZentraUi {
     settings: Settings,
@@ -13,6 +23,27 @@ struct ZentraUi {
     selected: String,
     tab: LayoutTab,
     status: SharedString,
+    scroll: ScrollHandle,
+    /// Pointer y and scroll offset y at the moment the scrollbar thumb was grabbed.
+    thumb_drag: Option<(f32, f32)>,
+    /// Offset y that the smooth scroll is easing towards; `None` when idle.
+    smooth_target: Option<f32>,
+    smooth_running: bool,
+    smooth_last_step: Option<Instant>,
+}
+
+
+/// Returns (track height, thumb height, maximum scroll distance), all in pixels.
+fn scroll_metrics(scroll: &ScrollHandle) -> (f32, f32, f32) {
+    let track = f32::from(scroll.bounds().size.height);
+    let max = f32::from(scroll.max_offset().y);
+    let content = track + max;
+    let thumb = if content > 0.0 {
+        (track * track / content).clamp(SCROLLBAR_MIN_THUMB.min(track), track)
+    } else {
+        track
+    };
+    (track, thumb, max)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -31,6 +62,62 @@ impl ZentraUi {
         self.selected = id;
         self.status = "".into();
         cx.notify();
+    }
+
+    fn drag_thumb(&mut self, pointer_y: f32, cx: &mut Context<Self>) {
+        let Some((start_y, start_offset)) = self.thumb_drag else { return };
+        let (track, thumb, max) = scroll_metrics(&self.scroll);
+        if max <= 0.0 {
+            return;
+        }
+        let travel = (track - thumb).max(1.0);
+        let offset = (start_offset - (pointer_y - start_y) * max / travel).clamp(-max, 0.0);
+        self.scroll.set_offset(point(px(0.0), px(offset)));
+        cx.notify();
+    }
+
+    fn scroll_wheel(&mut self, delta_y: f32, cx: &mut Context<Self>) {
+        let (_, _, max) = scroll_metrics(&self.scroll);
+        let base = self.smooth_target.unwrap_or_else(|| f32::from(self.scroll.offset().y));
+        self.smooth_target = Some((base + delta_y).clamp(-max, 0.0));
+        if !self.smooth_running {
+            self.smooth_running = true;
+            self.smooth_last_step = Some(Instant::now());
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(SMOOTH_SCROLL_FRAME).await;
+                    let keep_going = this.update(cx, |this, cx| this.smooth_scroll_step(cx)).unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            }).detach();
+        }
+    }
+
+    /// Advances the smooth scroll by one frame; returns `true` while it still has to run.
+    fn smooth_scroll_step(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(target) = self.smooth_target else {
+            self.smooth_running = false;
+            return false;
+        };
+        let current = f32::from(self.scroll.offset().y);
+        let now = Instant::now();
+        let elapsed_ms = self.smooth_last_step.map_or(0.0, |last| (now - last).as_secs_f32() * 1000.0);
+        self.smooth_last_step = Some(now);
+        let remaining = target - current;
+        let next = if remaining.abs() < 0.5 {
+            self.smooth_target = None;
+            self.smooth_running = false;
+            self.smooth_last_step = None;
+            target
+        } else {
+            let ease = 1.0 - (-elapsed_ms / SMOOTH_SCROLL_TIME_CONSTANT_MS).exp();
+            current + remaining * ease
+        };
+        self.scroll.set_offset(point(px(0.0), px(next)));
+        cx.notify();
+        self.smooth_running
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -85,7 +172,33 @@ impl Render for ZentraUi {
             .map(|layout| layout.name.clone()).unwrap_or_default();
         let feedback: SharedString = if dirty { "Unsaved layout change".into() } else { self.status.clone() };
 
-        div().id("root").size_full().overflow_y_scroll().bg(rgb(0x0D1520)).text_color(rgb(0xE8F0FA)).child(div().flex().flex_col().p_6().gap_4()
+        let (track, thumb, max) = scroll_metrics(&self.scroll);
+        let thumb_top = if max > 0.0 {
+            (track - thumb).max(0.0) * (-f32::from(self.scroll.offset().y) / max).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let scrollbar = (max > 0.0).then(|| div().absolute().top_0().bottom_0().right_0().w(px(10.0)).rounded_full().bg(rgb(0x101A26))
+            .child(div().id("scroll-thumb").absolute().left(px(2.0)).right(px(2.0))
+                .top(px(thumb_top)).h(px(thumb)).rounded_full()
+                .bg(rgb(0x4A5D74)).hover(|style| style.bg(rgb(0x6B819C))).cursor_pointer()
+                .on_mouse_down(GpuiMouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, _| {
+                    this.thumb_drag = Some((f32::from(event.position.y), f32::from(this.scroll.offset().y)));
+                    this.smooth_target = None;
+                }))));
+
+        div().relative().size_full().bg(rgb(0x0D1520)).text_color(rgb(0xE8F0FA))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.drag_thumb(f32::from(event.position.y), cx)))
+            .on_mouse_up(GpuiMouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                this.thumb_drag = None;
+                cx.notify();
+            }))
+            .child(div().id("root").size_full().overflow_hidden().track_scroll(&self.scroll)
+                .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                    let delta_y = f32::from(event.delta.pixel_delta(px(WHEEL_LINE_HEIGHT)).y);
+                    this.scroll_wheel(delta_y, cx);
+                }))
+                .child(div().flex().flex_col().p_6().gap_4()
             .child(div().flex().items_center().justify_between()
                 .child(div().flex().flex_col().gap_1()
                     .child(div().text_2xl().child("Zentra"))
@@ -124,7 +237,8 @@ impl Render for ZentraUi {
             .child(div().rounded_md().bg(rgb(0x172638)).p_4().flex().flex_col().gap_2()
                 .child(div().text_xs().text_color(rgb(0x91A3B8)).child("Settings file"))
                 .child(div().text_xs().text_color(rgb(0x9FB0C4)).child(self.config_path.clone())))
-            .child(div().text_xs().text_color(rgb(0x91A3B8)).child("Gesture and overlay editing are not yet exposed in this build.")))
+            .child(div().text_xs().text_color(rgb(0x91A3B8)).child("Gesture and overlay editing are not yet exposed in this build."))))
+            .children(scrollbar)
     }
 }
 
@@ -152,7 +266,8 @@ pub fn run(settings: Settings, config_path: String) {
             ..Default::default()
         }, move |_, cx| cx.new(|_| ZentraUi {
             settings: settings.clone(), layouts: layouts.clone(), gesture: gesture.clone(),
-            config_path: config_path.clone(),             selected: selected.clone(), tab: LayoutTab::Default, status: "".into(),
+            config_path: config_path.clone(), selected: selected.clone(), tab: LayoutTab::Default, status: "".into(),
+            scroll: ScrollHandle::new(), thumb_drag: None, smooth_target: None, smooth_running: false, smooth_last_step: None,
         })).detach_and_log_err(cx);
         cx.activate(true);
     });
