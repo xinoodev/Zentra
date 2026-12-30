@@ -50,7 +50,7 @@ The GPUI application owns the visible settings window. The low-level mouse hook 
 - Non-resizable windows keep their size and are centred in the selected zone. Resizable windows are fitted to the zone and clamped inside the work area, so minimum sizes enforced by the application cannot push them off-screen.
 - If the dragged window is closed, minimized or maximized during a drag, the drag is abandoned without snapping. A new gesture clears any leftover drag state first.
 - A gesture that remains a click (without dragging) does not snap the window. Releasing an active drag outside every zone leaves the window at its free-form position rather than snapping it to the last or nearest zone.
-- GPUI window showing the current gesture, a layout picker with a preview of every predefined and user layout, a "Save settings" button that writes the selected layout to the settings file, and the settings-file path.
+- GPUI window showing the current gesture, a layout picker with Default and Custom tabs and a preview of the selected layout, a "Save settings" button that writes the selected layout to the settings file, and the settings-file path.
 - Unit tests for geometry, layout interaction and settings serialization.
 
 ## Not implemented yet

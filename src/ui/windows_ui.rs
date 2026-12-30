@@ -11,10 +11,22 @@ struct ZentraUi {
     config_path: SharedString,
     /// Layout chosen in the picker; it becomes active only when saved.
     selected: String,
+    tab: LayoutTab,
     status: SharedString,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum LayoutTab {
+    Default,
+    Custom,
+}
+
 impl ZentraUi {
+    fn set_tab(&mut self, tab: LayoutTab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        cx.notify();
+    }
+
     fn select(&mut self, id: String, cx: &mut Context<Self>) {
         self.selected = id;
         self.status = "".into();
@@ -38,7 +50,11 @@ impl ZentraUi {
 
 impl Render for ZentraUi {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let buttons = self.layouts.iter().map(|layout| {
+        let tab = self.tab;
+        let custom_ids: Vec<String> = self.settings.layouts.iter().map(|layout| layout.id.clone()).collect();
+        let buttons = self.layouts.iter()
+            .filter(|layout| (tab == LayoutTab::Custom) == custom_ids.contains(&layout.id))
+            .map(|layout| {
             let id = layout.id.clone();
             let active = layout.id == self.selected;
             let (base, hover) = if active { (0x2F6FA8, 0x3B82C4) } else { (0x203A54, 0x2C4D6B) };
@@ -61,7 +77,7 @@ impl Render for ZentraUi {
                         .rounded_md().flex().items_center().justify_center()
                         .text_color(rgb(0xE8F0FA)).child(format!("{:02}", index + 1))
                 }).collect::<Vec<_>>();
-                div().relative().w_full().h(px(200.0)).rounded_lg().bg(rgb(0x0A111B)).children(zones)
+                div().relative().flex_shrink_0().w_full().h(px(200.0)).rounded_lg().bg(rgb(0x0A111B)).children(zones)
             });
 
         let dirty = self.selected != self.settings.active_layout;
@@ -69,7 +85,7 @@ impl Render for ZentraUi {
             .map(|layout| layout.name.clone()).unwrap_or_default();
         let feedback: SharedString = if dirty { "Unsaved layout change".into() } else { self.status.clone() };
 
-        div().size_full().flex().flex_col().bg(rgb(0x0D1520)).text_color(rgb(0xE8F0FA)).p_6().gap_4()
+        div().id("root").size_full().overflow_y_scroll().bg(rgb(0x0D1520)).text_color(rgb(0xE8F0FA)).child(div().flex().flex_col().p_6().gap_4()
             .child(div().flex().items_center().justify_between()
                 .child(div().flex().flex_col().gap_1()
                     .child(div().text_2xl().child("Zentra"))
@@ -80,7 +96,22 @@ impl Render for ZentraUi {
                 .child(div().text_lg().child(self.gesture.clone()))
                 .child(div().text_sm().text_color(rgb(0x91A3B8)).child("Hold the modifier and mouse button, move the window, then release to snap.")))
             .child(div().text_base().child(format!("Layout · active: {active_name}")))
+            .child(div().flex().gap_2()
+                .child(div().id("tab-default")
+                    .rounded_md().px_4().py_2().text_sm().cursor_pointer()
+                    .bg(if tab == LayoutTab::Default { rgb(0x2F6FA8) } else { rgb(0x203A54) })
+                    .hover(|style| style.bg(rgb(0x3B82C4)))
+                    .child("Default")
+                    .on_click(cx.listener(|this, _, _, cx| this.set_tab(LayoutTab::Default, cx))))
+                .child(div().id("tab-custom")
+                    .rounded_md().px_4().py_2().text_sm().cursor_pointer()
+                    .bg(if tab == LayoutTab::Custom { rgb(0x2F6FA8) } else { rgb(0x203A54) })
+                    .hover(|style| style.bg(rgb(0x3B82C4)))
+                    .child("Custom")
+                    .on_click(cx.listener(|this, _, _, cx| this.set_tab(LayoutTab::Custom, cx)))))
             .child(div().flex().flex_wrap().gap_2().children(buttons))
+            .children((tab == LayoutTab::Custom && custom_ids.is_empty())
+                .then(|| div().text_sm().text_color(rgb(0x91A3B8)).child("No custom layouts yet.")))
             .children(preview)
             .child(div().flex().items_center().gap_3()
                 .child(div().id("save-settings")
@@ -93,7 +124,7 @@ impl Render for ZentraUi {
             .child(div().rounded_md().bg(rgb(0x172638)).p_4().flex().flex_col().gap_2()
                 .child(div().text_xs().text_color(rgb(0x91A3B8)).child("Settings file"))
                 .child(div().text_xs().text_color(rgb(0x9FB0C4)).child(self.config_path.clone())))
-            .child(div().text_xs().text_color(rgb(0x91A3B8)).child("Gesture and overlay editing are not yet exposed in this build."))
+            .child(div().text_xs().text_color(rgb(0x91A3B8)).child("Gesture and overlay editing are not yet exposed in this build.")))
     }
 }
 
@@ -115,13 +146,13 @@ pub fn run(settings: Settings, config_path: String) {
     let selected = settings.active_layout.clone();
     let config_path: SharedString = config_path.into();
     application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(740.0), px(810.0)), cx);
+        let bounds = Bounds::centered(None, size(px(740.0), px(700.0)), cx);
         cx.open_window(WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
         }, move |_, cx| cx.new(|_| ZentraUi {
             settings: settings.clone(), layouts: layouts.clone(), gesture: gesture.clone(),
-            config_path: config_path.clone(), selected: selected.clone(), status: "".into(),
+            config_path: config_path.clone(),             selected: selected.clone(), tab: LayoutTab::Default, status: "".into(),
         })).detach_and_log_err(cx);
         cx.activate(true);
     });
