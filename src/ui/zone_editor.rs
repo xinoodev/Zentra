@@ -327,7 +327,7 @@ impl Render for VisualEditor {
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.pointer_move(event.position, cx)))
             .on_mouse_up(GpuiMouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.pointer_up(cx)))
-            .child(div().absolute().size_full()
+            .child(div().absolute().top(px(4.0)).left(px(2.0)).right(px(2.0)).bottom(px(2.0))
                 .on_mouse_down(GpuiMouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| this.pointer_down(event.position, cx)))
                 .children(zone_views)
                 .children(guides))
