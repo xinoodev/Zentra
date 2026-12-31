@@ -1,0 +1,312 @@
+//! Fullscreen visual layout editor: a transparent popup drawn over the primary monitor.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui::{App, Bounds, Context, FocusHandle, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, prelude::*, px, relative, rgb, rgba, size, TaskExt};
+use gpui::MouseButton as GpuiMouseButton;
+
+use crate::config::Settings;
+use crate::geometry::NormalizedRect;
+use crate::ui::windows_ui::{button, new_layout_id};
+use crate::zones::editor::{self, SplitAxis};
+use crate::zones::layout::Layout;
+
+/// Guide positions (normalized) that drags snap to.
+const GUIDES: [f32; 3] = [0.25, 0.5, 0.75];
+const SNAP_TOLERANCE: f32 = 0.015;
+/// Distance (normalized) within which the pointer grabs a divider.
+const DIVIDER_GRAB_TOLERANCE: f32 = 0.02;
+const RESIZE_STEP: f32 = 0.05;
+const EDGE_EPSILON: f32 = 1e-4;
+
+/// Snaps a divider position to the nearest guide when it is close enough.
+pub fn snap(value: f32) -> f32 {
+    GUIDES.iter().copied().find(|guide| (guide - value).abs() <= SNAP_TOLERANCE).unwrap_or(value)
+}
+
+/// Callback that receives the settings to persist when the visual editor saves.
+type SaveHandler = Box<dyn Fn(Settings, &mut App)>;
+
+/// Opens the visual editor for `existing` (or a new layout). `on_save` receives the updated settings.
+pub fn open(cx: &mut App, settings: Settings, existing: Option<String>, on_save: impl Fn(Settings, &mut App) + 'static) {
+    let (id, name, zones) = match existing.and_then(|id| settings.layouts.iter().find(|l| l.id == id).cloned()) {
+        Some(layout) => (layout.id, layout.name, layout.zones),
+        None => (
+            new_layout_id(),
+            format!("Custom {}", settings.layouts.len() + 1),
+            vec![NormalizedRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }],
+        ),
+    };
+    let display = cx.primary_display();
+    let bounds = display.as_ref().map(|d| d.bounds())
+        .unwrap_or_else(|| Bounds::centered(None, size(px(1280.0), px(720.0)), cx));
+    let screen = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: None,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        display_id: display.as_ref().map(|d| d.id()),
+        ..Default::default()
+    };
+    let on_save: SaveHandler = Box::new(on_save);
+    cx.open_window(options, move |window, cx| {
+        let view = cx.new(|cx| VisualEditor {
+            id,
+            name,
+            settings,
+            screen,
+            zones,
+            selected: Some(0),
+            drag: None,
+            error: None,
+            panel: Rc::new(Cell::new([0.0; 4])),
+            focus_handle: cx.focus_handle(),
+            on_save,
+        });
+        let focus = view.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+        view
+    }).detach_and_log_err(cx);
+}
+
+/// Divider being dragged. `base` keeps the zones from drag start so moves are not cumulative.
+struct Drag {
+    axis: SplitAxis,
+    position: f32,
+    current: f32,
+    base: Vec<NormalizedRect>,
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Split(SplitAxis),
+    Remove,
+    Nudge { horizontal: bool, delta: f32 },
+}
+
+pub struct VisualEditor {
+    id: String,
+    name: String,
+    settings: Settings,
+    /// Monitor size in logical pixels.
+    screen: (f32, f32),
+    zones: Vec<NormalizedRect>,
+    selected: Option<usize>,
+    drag: Option<Drag>,
+    error: Option<String>,
+    /// Monitor representation origin x, y and size w, h in pixels, written during prepaint.
+    panel: Rc<Cell<[f32; 4]>>,
+    focus_handle: FocusHandle,
+    on_save: SaveHandler,
+}
+
+impl VisualEditor {
+    fn to_normalized(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
+        let [x, y, w, h] = self.panel.get();
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        Some(((f32::from(position.x) - x) / w, (f32::from(position.y) - y) / h))
+    }
+
+    fn pointer_down(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some((nx, ny)) = self.to_normalized(position) else { return };
+        let divider = editor::dividers(&self.zones).into_iter().find(|d| match d.axis {
+            SplitAxis::LeftRight => (d.position - nx).abs() < DIVIDER_GRAB_TOLERANCE && ny >= d.start && ny <= d.end,
+            SplitAxis::TopBottom => (d.position - ny).abs() < DIVIDER_GRAB_TOLERANCE && nx >= d.start && nx <= d.end,
+        });
+        match divider {
+            Some(d) => {
+                self.drag = Some(Drag { axis: d.axis, position: d.position, current: d.position, base: self.zones.clone() });
+            }
+            None => {
+                self.selected = self.zones.iter().position(|z| {
+                    nx >= z.x && nx <= z.x + z.width && ny >= z.y && ny <= z.y + z.height
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn pointer_move(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some((nx, ny)) = self.to_normalized(position) else { return };
+        let Some(drag) = self.drag.as_mut() else { return };
+        let raw = if drag.axis == SplitAxis::LeftRight { nx } else { ny };
+        let target = snap(raw.clamp(0.0, 1.0));
+        let zones = editor::move_divider(&drag.base, drag.axis, drag.position, target);
+        drag.current = target;
+        // Clamping keeps the layout valid; a rejected move leaves the previous preview in place.
+        if editor::validate_tiling(&zones).is_ok() {
+            self.zones = zones;
+        }
+        cx.notify();
+    }
+
+    fn pointer_up(&mut self, cx: &mut Context<Self>) {
+        self.drag = None;
+        cx.notify();
+    }
+
+    fn act(&mut self, action: Action, cx: &mut Context<Self>) {
+        let Some(index) = self.selected.filter(|index| *index < self.zones.len()) else {
+            self.error = Some("Select a zone first.".into());
+            cx.notify();
+            return;
+        };
+        let result = match action {
+            Action::Split(axis) => editor::split(&self.zones, index, axis, 0.5),
+            Action::Remove => editor::remove(&self.zones, index),
+            Action::Nudge { horizontal, delta } => Ok(self.nudged(index, horizontal, delta)),
+        };
+        match result.and_then(|zones| editor::validate_tiling(&zones).map(|_| zones)) {
+            Ok(zones) => {
+                self.zones = zones;
+                self.error = None;
+                if matches!(action, Action::Remove) {
+                    self.selected = self.zones.len().checked_sub(1).map(|last| index.min(last));
+                }
+            }
+            Err(error) => self.error = Some(error),
+        }
+        cx.notify();
+    }
+
+    /// Moves the trailing edge of the zone when it is internal, otherwise the leading edge.
+    fn nudged(&self, index: usize, horizontal: bool, delta: f32) -> Vec<NormalizedRect> {
+        let zone = self.zones[index];
+        let (axis, near, far) = if horizontal {
+            (SplitAxis::LeftRight, zone.x, zone.x + zone.width)
+        } else {
+            (SplitAxis::TopBottom, zone.y, zone.y + zone.height)
+        };
+        let position = if far < 1.0 - EDGE_EPSILON { far } else { near };
+        editor::move_divider(&self.zones, axis, position, position + delta)
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = editor::validate_tiling(&self.zones) {
+            self.error = Some(error);
+            cx.notify();
+            return;
+        }
+        let layout = Layout {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            monitor: "primary".into(),
+            zones: self.zones.clone(),
+        };
+        let mut next = self.settings.clone();
+        match next.layouts.iter_mut().find(|l| l.id == self.id) {
+            Some(slot) => *slot = layout,
+            None => next.layouts.push(layout),
+        }
+        next.active_layout = self.id.clone();
+        (self.on_save)(next, cx);
+        window.remove_window();
+    }
+}
+
+impl Render for VisualEditor {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (screen_w, screen_h) = self.screen;
+        let selected = self.selected;
+        let panel = self.panel.clone();
+
+        let zone_views = self.zones.iter().enumerate().map(|(index, zone)| {
+            let highlighted = selected == Some(index);
+            let width_px = (zone.width * screen_w).round();
+            let height_px = (zone.height * screen_h).round();
+            div().absolute()
+                .left(relative(zone.x)).top(relative(zone.y))
+                .w(relative(zone.width)).h(relative(zone.height))
+                .p_2().border_2()
+                .border_color(rgb(if highlighted { 0x4FA3E0 } else { 0x3B526D }))
+                .bg(rgba(if highlighted { 0x4FA3E033 } else { 0x17263C99 }))
+                .rounded_md().flex().flex_col().items_center().justify_center().gap_1()
+                .text_color(rgb(0xE8F0FA))
+                .child(div().text_lg().child(format!("{:02}", index + 1)))
+                .child(div().text_xs().text_color(rgb(0x9FB0C4)).child(format!("{width_px} × {height_px} px")))
+        }).collect::<Vec<_>>();
+
+        let mut guides = Vec::new();
+        for guide in GUIDES {
+            guides.push(div().absolute().top_0().bottom_0().left(relative(guide)).w(px(1.0)).bg(rgba(0xFFFFFF26)));
+            guides.push(div().absolute().left_0().right_0().top(relative(guide)).h(px(1.0)).bg(rgba(0xFFFFFF26)));
+        }
+        if let Some(drag) = self.drag.as_ref() {
+            guides.push(match drag.axis {
+                SplitAxis::LeftRight => div().absolute().top_0().bottom_0().left(relative(drag.current)).w(px(2.0)).bg(rgb(0x4FA3E0)),
+                SplitAxis::TopBottom => div().absolute().left_0().right_0().top(relative(drag.current)).h(px(2.0)).bg(rgb(0x4FA3E0)),
+            });
+        }
+
+        let header = div().absolute().top(px(16.0)).left(px(48.0)).flex().flex_col().gap_1()
+            .child(div().text_lg().child(format!("Visual editor · {}", self.name)))
+            .child(div().text_xs().text_color(rgb(0x9FB0C4))
+                .child("Click a zone to select it · Drag a divider to move it · Delete removes the zone · Esc closes"));
+
+        let toolbar = div().absolute().left_0().right_0().bottom(px(20.0)).flex().flex_col().items_center().gap_2()
+            .children(self.error.clone().map(|error| div().text_sm().text_color(rgb(0xF2A65A)).child(error)))
+            .child(div().flex().flex_wrap().justify_center().gap_2()
+                .child(button("vz-split-lr", "Split left/right", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.act(Action::Split(SplitAxis::LeftRight), cx))))
+                .child(button("vz-split-tb", "Split top/bottom", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.act(Action::Split(SplitAxis::TopBottom), cx))))
+                .child(button("vz-remove", "Delete zone", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.act(Action::Remove, cx))))
+                .child(button("vz-wider", "Wider", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.act(Action::Nudge { horizontal: true, delta: RESIZE_STEP }, cx))))
+                .child(button("vz-narrower", "Narrower", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.act(Action::Nudge { horizontal: true, delta: -RESIZE_STEP }, cx))))
+                .child(button("vz-taller", "Taller", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.act(Action::Nudge { horizontal: false, delta: RESIZE_STEP }, cx))))
+                .child(button("vz-shorter", "Shorter", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.act(Action::Nudge { horizontal: false, delta: -RESIZE_STEP }, cx))))
+                .child(button("vz-save", "Save layout", true)
+                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))))
+                .child(button("vz-cancel", "Cancel", false)
+                    .on_click(cx.listener(|_, _, window, _| window.remove_window()))));
+
+        div().size_full().relative()
+            .track_focus(&self.focus_handle)
+            .bg(rgba(0x05080FE0))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| match event.keystroke.key.as_str() {
+                "escape" => window.remove_window(),
+                "delete" | "backspace" => this.act(Action::Remove, cx),
+                _ => {}
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.pointer_move(event.position, cx)))
+            .on_mouse_up(GpuiMouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.pointer_up(cx)))
+            .child(header)
+            .child(div().absolute().left(px(48.0)).top(px(72.0)).right(px(48.0)).bottom(px(110.0))
+                .rounded_lg().border_1().border_color(rgb(0x3B526D)).bg(rgb(0x0A111B))
+                .on_mouse_down(GpuiMouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| this.pointer_down(event.position, cx)))
+                .child(canvas(
+                    move |bounds, _, _| panel.set([
+                        f32::from(bounds.origin.x), f32::from(bounds.origin.y),
+                        f32::from(bounds.size.width), f32::from(bounds.size.height),
+                    ]),
+                    |_, _, _, _| {},
+                ).absolute().size_full())
+                .children(zone_views)
+                .children(guides))
+            .child(toolbar)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::snap;
+
+    #[test]
+    fn snaps_only_near_guides() {
+        assert_eq!(snap(0.51), 0.5);
+        assert_eq!(snap(0.74), 0.75);
+        assert_eq!(snap(0.7), 0.7);
+        assert_eq!(snap(0.4), 0.4);
+    }
+}

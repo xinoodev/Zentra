@@ -8,6 +8,7 @@ use gpui_platform::application;
 
 use crate::config::{Modifier, MouseButton, Settings};
 use crate::geometry::NormalizedRect;
+use crate::ui::zone_editor;
 use crate::zones::editor::{self, SplitAxis};
 use crate::zones::layout::Layout;
 
@@ -139,7 +140,7 @@ impl Editor {
     }
 }
 
-fn button(id: &'static str, label: &'static str, primary: bool) -> Stateful<gpui::Div> {
+pub(super) fn button(id: &'static str, label: &'static str, primary: bool) -> Stateful<gpui::Div> {
     div().id(id)
         .rounded_md().px_3().py_2().text_sm().cursor_pointer()
         .bg(if primary { rgb(0x2F6FA8) } else { rgb(0x203A54) })
@@ -148,7 +149,7 @@ fn button(id: &'static str, label: &'static str, primary: bool) -> Stateful<gpui
 }
 
 /// Unique id for a custom layout, based on the current time.
-fn new_layout_id() -> String {
+pub(super) fn new_layout_id() -> String {
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -239,6 +240,24 @@ impl ZentraUi {
             None => Editor::new(None, vec![NormalizedRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }]),
         });
         cx.notify();
+    }
+
+    /// Opens the fullscreen visual editor; the saved settings are applied through `apply_visual_save`.
+    fn open_visual_editor(&mut self, existing: Option<String>, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        zone_editor::open(cx, self.settings.clone(), existing, move |next, cx| {
+            let _ = weak.update(cx, |this, cx| this.apply_visual_save(next, cx));
+        });
+    }
+
+    fn apply_visual_save(&mut self, next: Settings, cx: &mut Context<Self>) {
+        let id = next.active_layout.clone();
+        let result = self.commit(next);
+        if result.is_ok() {
+            self.selected = id;
+            self.tab = LayoutTab::Custom;
+        }
+        self.set_status(result, "Layout saved and applied.", "Could not save layout", cx);
     }
 
     fn edit_action(&mut self, action: EditAction, cx: &mut Context<Self>) {
@@ -629,8 +648,15 @@ impl Render for ZentraUi {
         let actions = (!editing).then(|| div().flex().flex_wrap().gap_2()
             .children((tab == LayoutTab::Custom).then(|| button("layout-new", "New custom layout", false)
                 .on_click(cx.listener(|this, _, _, cx| this.open_editor(None, cx)))))
+            .children((tab == LayoutTab::Custom).then(|| button("layout-new-visual", "Visual editor", true)
+                .on_click(cx.listener(|this, _, _, cx| this.open_visual_editor(None, cx)))))
             .children(custom_selected.then(|| button("layout-edit", "Edit selected layout", false)
-                .on_click(cx.listener(move |this, _, _, cx| this.open_editor(Some(selected_id.clone()), cx)))))
+                .on_click(cx.listener({
+                    let selected_id = selected_id.clone();
+                    move |this, _, _, cx| this.open_editor(Some(selected_id.clone()), cx)
+                }))))
+            .children(custom_selected.then(|| button("layout-edit-visual", "Edit visually", false)
+                .on_click(cx.listener(move |this, _, _, cx| this.open_visual_editor(Some(selected_id.clone()), cx)))))
             .children((tab == LayoutTab::Default || selected_is_custom).then(|| button("layout-duplicate", "Duplicate", false)
                 .on_click(cx.listener(|this, _, _, cx| this.duplicate_selected(cx)))))
             .children(custom_selected.then(|| button("layout-rename", "Rename", false)
