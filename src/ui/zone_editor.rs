@@ -6,7 +6,7 @@ use gpui::MouseButton as GpuiMouseButton;
 use crate::config::Settings;
 use crate::geometry::{NormalizedRect, Rect};
 use crate::platform::windows::{monitors, zone_target};
-use crate::ui::windows_ui::{button, new_layout_id};
+use crate::ui::windows_ui::new_layout_id;
 use crate::zones::editor::{self, SplitAxis};
 use crate::zones::layout::Layout;
 
@@ -73,6 +73,17 @@ pub fn open(cx: &mut App, settings: Settings, existing: Option<String>, on_save:
         window.focus(&focus, cx);
         view
     }).detach_and_log_err(cx);
+}
+
+/// Styled toolbar button for the editor: white label, rounded, with a hover state.
+fn button(id: &'static str, label: &'static str, primary: bool) -> gpui::Stateful<gpui::Div> {
+    div().id(id)
+        .rounded_lg().px_4().py_2().text_sm().font_weight(gpui::FontWeight::MEDIUM)
+        .cursor_pointer().border_1().border_color(rgb(if primary { 0x6BB6F0 } else { 0x3B526D }))
+        .bg(rgb(if primary { 0x2F7FD0 } else { 0x1B2B40 }))
+        .text_color(rgb(0xFFFFFF))
+        .hover(|style| style.bg(rgb(if primary { 0x4A95E0 } else { 0x2A4060 })))
+        .child(label)
 }
 
 /// Divider being dragged. `base` keeps the zones from drag start so moves are not cumulative.
@@ -257,7 +268,7 @@ impl Render for VisualEditor {
                 .left(relative(x)).top(relative(y))
                 .w(relative(w)).h(relative(h))
                 .p_2().border_2()
-                .border_color(rgb(if highlighted { 0x4FA3E0 } else { 0x3B526D }))
+                .border_color(rgb(if highlighted { 0x7CC4FF } else { 0x6A8BB0 }))
                 .bg(rgba(if highlighted { 0x4FA3E033 } else { 0x17263C99 }))
                 .rounded_md().flex().flex_col().items_center().justify_center().gap_1()
                 .text_color(rgb(0xE8F0FA))
@@ -280,8 +291,8 @@ impl Render for VisualEditor {
         }
 
         let header = div().absolute().top(px(16.0)).left(px(48.0)).flex().flex_col().gap_1()
-            .child(div().text_lg().child(format!("Visual editor · {}", self.name)))
-            .child(div().text_xs().text_color(rgb(0x9FB0C4))
+            .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child(format!("Visual editor · {}", self.name)))
+            .child(div().text_xs().text_color(rgb(0xC5D3E3))
                 .child("Click a zone to select it · Drag a divider to move it · Delete removes the zone · Esc closes"));
 
         let toolbar = div().absolute().left_0().right_0().bottom(relative(1.0 - wy - wh)).mb(px(20.0)).flex().flex_col().items_center().gap_2()
