@@ -1,13 +1,11 @@
 //! Fullscreen visual layout editor: a transparent popup drawn over the primary monitor.
 
-use std::cell::Cell;
-use std::rc::Rc;
-
-use gpui::{App, Bounds, Context, FocusHandle, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, prelude::*, px, relative, rgb, rgba, size, TaskExt};
+use gpui::{App, Bounds, Context, FocusHandle, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, prelude::*, px, relative, rgb, rgba, size, TaskExt};
 use gpui::MouseButton as GpuiMouseButton;
 
 use crate::config::Settings;
-use crate::geometry::NormalizedRect;
+use crate::geometry::{NormalizedRect, Rect};
+use crate::platform::windows::{monitors, zone_target};
 use crate::ui::windows_ui::{button, new_layout_id};
 use crate::zones::editor::{self, SplitAxis};
 use crate::zones::layout::Layout;
@@ -38,10 +36,12 @@ pub fn open(cx: &mut App, settings: Settings, existing: Option<String>, on_save:
             vec![NormalizedRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }],
         ),
     };
+    let Some(monitor) = monitors::enumerate().into_iter().find(|m| m.is_primary) else { return };
     let display = cx.primary_display();
     let bounds = display.as_ref().map(|d| d.bounds())
         .unwrap_or_else(|| Bounds::centered(None, size(px(1280.0), px(720.0)), cx));
     let screen = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let gap = settings.zone_gap;
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
@@ -63,7 +63,9 @@ pub fn open(cx: &mut App, settings: Settings, existing: Option<String>, on_save:
             selected: Some(0),
             drag: None,
             error: None,
-            panel: Rc::new(Cell::new([0.0; 4])),
+            monitor: monitor.bounds,
+            work: monitor.work_area,
+            gap,
             focus_handle: cx.focus_handle(),
             on_save,
         });
@@ -98,19 +100,52 @@ pub struct VisualEditor {
     selected: Option<usize>,
     drag: Option<Drag>,
     error: Option<String>,
-    /// Monitor representation origin x, y and size w, h in pixels, written during prepaint.
-    panel: Rc<Cell<[f32; 4]>>,
+    /// Physical pixel bounds of the primary monitor, used to place zones exactly as the overlay does.
+    monitor: Rect,
+    /// Physical pixel work area (monitor minus taskbar) that zones are normalized against.
+    work: Rect,
+    gap: u32,
     focus_handle: FocusHandle,
     on_save: SaveHandler,
 }
 
+/// Converts a physical pixel rect into `[x, y, width, height]` fractions of the monitor.
+fn fraction(monitor: Rect, rect: Rect) -> [f32; 4] {
+    let (monitor_w, monitor_h) = (monitor.width() as f32, monitor.height() as f32);
+    [
+        (rect.left - monitor.left) as f32 / monitor_w,
+        (rect.top - monitor.top) as f32 / monitor_h,
+        rect.width() as f32 / monitor_w,
+        rect.height() as f32 / monitor_h,
+    ]
+}
+
 impl VisualEditor {
+    fn work_fraction(&self) -> [f32; 4] {
+        fraction(self.monitor, self.work)
+    }
+
+    /// Fractions of the monitor for the window-visible frame of `zone`, plus its size in physical px.
+    fn zone_box(&self, zone: NormalizedRect) -> ([f32; 4], i32, i32) {
+        match zone_target(zone, self.work, self.gap) {
+            Some(target) => (fraction(self.monitor, target), target.width(), target.height()),
+            None => {
+                let [wx, wy, ww, wh] = self.work_fraction();
+                ([wx + zone.x * ww, wy + zone.y * wh, zone.width * ww, zone.height * wh], 0, 0)
+            }
+        }
+    }
+
+    /// Maps a window position (logical px, window covers the monitor) to work-area normalized coordinates.
     fn to_normalized(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
-        let [x, y, w, h] = self.panel.get();
-        if w <= 0.0 || h <= 0.0 {
+        let (screen_w, screen_h) = self.screen;
+        let [wx, wy, ww, wh] = self.work_fraction();
+        if screen_w <= 0.0 || screen_h <= 0.0 || ww <= 0.0 || wh <= 0.0 {
             return None;
         }
-        Some(((f32::from(position.x) - x) / w, (f32::from(position.y) - y) / h))
+        let fx = f32::from(position.x) / screen_w;
+        let fy = f32::from(position.y) / screen_h;
+        Some(((fx - wx) / ww, (fy - wy) / wh))
     }
 
     fn pointer_down(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -212,17 +247,15 @@ impl VisualEditor {
 
 impl Render for VisualEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (screen_w, screen_h) = self.screen;
         let selected = self.selected;
-        let panel = self.panel.clone();
+        let [wx, wy, ww, wh] = self.work_fraction();
 
         let zone_views = self.zones.iter().enumerate().map(|(index, zone)| {
             let highlighted = selected == Some(index);
-            let width_px = (zone.width * screen_w).round();
-            let height_px = (zone.height * screen_h).round();
+            let ([x, y, w, h], width_px, height_px) = self.zone_box(*zone);
             div().absolute()
-                .left(relative(zone.x)).top(relative(zone.y))
-                .w(relative(zone.width)).h(relative(zone.height))
+                .left(relative(x)).top(relative(y))
+                .w(relative(w)).h(relative(h))
                 .p_2().border_2()
                 .border_color(rgb(if highlighted { 0x4FA3E0 } else { 0x3B526D }))
                 .bg(rgba(if highlighted { 0x4FA3E033 } else { 0x17263C99 }))
@@ -234,13 +267,15 @@ impl Render for VisualEditor {
 
         let mut guides = Vec::new();
         for guide in GUIDES {
-            guides.push(div().absolute().top_0().bottom_0().left(relative(guide)).w(px(1.0)).bg(rgba(0xFFFFFF26)));
-            guides.push(div().absolute().left_0().right_0().top(relative(guide)).h(px(1.0)).bg(rgba(0xFFFFFF26)));
+            let x = wx + guide * ww;
+            let y = wy + guide * wh;
+            guides.push(div().absolute().top(relative(wy)).h(relative(wh)).left(relative(x)).w(px(1.0)).bg(rgba(0xFFFFFF26)));
+            guides.push(div().absolute().left(relative(wx)).w(relative(ww)).top(relative(y)).h(px(1.0)).bg(rgba(0xFFFFFF26)));
         }
         if let Some(drag) = self.drag.as_ref() {
             guides.push(match drag.axis {
-                SplitAxis::LeftRight => div().absolute().top_0().bottom_0().left(relative(drag.current)).w(px(2.0)).bg(rgb(0x4FA3E0)),
-                SplitAxis::TopBottom => div().absolute().left_0().right_0().top(relative(drag.current)).h(px(2.0)).bg(rgb(0x4FA3E0)),
+                SplitAxis::LeftRight => div().absolute().top(relative(wy)).h(relative(wh)).left(relative(wx + drag.current * ww)).w(px(2.0)).bg(rgb(0x4FA3E0)),
+                SplitAxis::TopBottom => div().absolute().left(relative(wx)).w(relative(ww)).top(relative(wy + drag.current * wh)).h(px(2.0)).bg(rgb(0x4FA3E0)),
             });
         }
 
@@ -249,7 +284,7 @@ impl Render for VisualEditor {
             .child(div().text_xs().text_color(rgb(0x9FB0C4))
                 .child("Click a zone to select it · Drag a divider to move it · Delete removes the zone · Esc closes"));
 
-        let toolbar = div().absolute().left_0().right_0().bottom(px(20.0)).flex().flex_col().items_center().gap_2()
+        let toolbar = div().absolute().left_0().right_0().bottom(relative(1.0 - wy - wh)).mb(px(20.0)).flex().flex_col().items_center().gap_2()
             .children(self.error.clone().map(|error| div().text_sm().text_color(rgb(0xF2A65A)).child(error)))
             .child(div().flex().flex_wrap().justify_center().gap_2()
                 .child(button("vz-split-lr", "Split left/right", false)
@@ -281,19 +316,11 @@ impl Render for VisualEditor {
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.pointer_move(event.position, cx)))
             .on_mouse_up(GpuiMouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.pointer_up(cx)))
-            .child(header)
-            .child(div().absolute().left(px(48.0)).top(px(72.0)).right(px(48.0)).bottom(px(110.0))
-                .rounded_lg().border_1().border_color(rgb(0x3B526D)).bg(rgb(0x0A111B))
+            .child(div().absolute().size_full()
                 .on_mouse_down(GpuiMouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| this.pointer_down(event.position, cx)))
-                .child(canvas(
-                    move |bounds, _, _| panel.set([
-                        f32::from(bounds.origin.x), f32::from(bounds.origin.y),
-                        f32::from(bounds.size.width), f32::from(bounds.size.height),
-                    ]),
-                    |_, _, _, _| {},
-                ).absolute().size_full())
                 .children(zone_views)
                 .children(guides))
+            .child(header)
             .child(toolbar)
     }
 }
