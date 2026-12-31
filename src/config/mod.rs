@@ -57,10 +57,13 @@ fn default_true() -> bool { true }
 fn default_opacity() -> u8 { 82 }
 fn default_active_layout() -> String { "columns-2".into() }
 
+/// Version of the settings file format. Bump it when the format changes and add a migration in `Settings::migrate`.
+pub const SCHEMA_VERSION: u32 = 1;
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: SCHEMA_VERSION,
             start_with_windows: false,
             show_zone_overlay: true,
             overlay_opacity: default_opacity(),
@@ -76,6 +79,8 @@ impl Settings {
     pub fn from_toml(input: &str) -> Result<Self, toml::de::Error> { toml::from_str(input) }
     pub fn to_toml(&self) -> Result<String, toml::ser::Error> { toml::to_string_pretty(self) }
 
+    /// Loads the settings file. A damaged file is copied to `config.toml.bak` and replaced by defaults
+    /// so the app can still start; valid layouts inside a partly damaged file are kept.
     pub fn load() -> ZentraResult<Self> {
         let path = Self::path()?;
         if !path.exists() {
@@ -85,19 +90,68 @@ impl Settings {
         }
         let content = fs::read_to_string(&path)
             .map_err(|error| ZentraError::Config(format!("could not read {}: {error}", path.display())))?;
-        match Self::from_toml(&content)
-            .map_err(|error| ZentraError::Config(format!("invalid settings file: {error}")))
-            .and_then(|settings| settings.validate().map(|()| settings))
-        {
-            Ok(settings) => Ok(settings),
+        match Self::parse_recovering(&content) {
+            Ok((settings, warnings)) => {
+                for warning in warnings { eprintln!("Zentra: {warning}"); }
+                Ok(settings)
+            }
             Err(error) => {
                 // Keep a copy of the unreadable file so the user's layouts are not lost.
                 let _ = fs::copy(&path, path.with_extension("toml.bak"));
-                Err(error)
+                eprintln!("Zentra: {error}; the previous file was saved as config.toml.bak and defaults were loaded");
+                Ok(Self::default())
             }
         }
     }
 
+    /// Parses settings, dropping individual layouts that are invalid or duplicated and resetting an
+    /// unknown `active_layout` to the default. Returns the settings plus a message for each recovery.
+    pub fn parse_recovering(input: &str) -> Result<(Self, Vec<String>), String> {
+        let mut table: toml::Table = input.parse().map_err(|error| format!("invalid settings file: {error}"))?;
+        let layouts = table.remove("layouts");
+        let mut settings: Self = toml::Value::Table(table).try_into()
+            .map_err(|error| format!("invalid settings file: {error}"))?;
+        Self::migrate(&mut settings)?;
+        settings.validate_fields().map_err(|error| error.to_string())?;
+
+        let mut warnings = Vec::new();
+        if let Some(toml::Value::Array(items)) = layouts {
+            for item in items {
+                let layout = item.try_into::<Layout>().map_err(|error| error.to_string())
+                    .and_then(|layout| layout.validate().map(|()| layout).map_err(|error| error.to_string()));
+                match layout {
+                    Ok(layout) if settings.layouts.iter().any(|kept| kept.id == layout.id) => {
+                        warnings.push(format!("dropped duplicated layout '{}'", layout.id));
+                    }
+                    Ok(layout) => settings.layouts.push(layout),
+                    Err(error) => warnings.push(format!("dropped invalid layout: {error}")),
+                }
+            }
+        }
+        if !settings.available_layouts().iter().any(|layout| layout.id == settings.active_layout) {
+            warnings.push(format!("active layout '{}' not found, using the default", settings.active_layout));
+            settings.active_layout = default_active_layout();
+        }
+        settings.validate().map_err(|error| error.to_string())?;
+        Ok((settings, warnings))
+    }
+
+    /// Upgrades settings written by older versions. Version 1 is the first format, so nothing to do yet;
+    /// add a branch here when the format changes. Files from newer versions are rejected so they are not overwritten.
+    fn migrate(settings: &mut Self) -> Result<(), String> {
+        match settings.schema_version {
+            0 => Err("settings schema_version 0 is not supported".into()),
+            1 => Ok(()),
+            version if version > SCHEMA_VERSION => {
+                Err(format!("settings were written by a newer version (schema {version})"))
+            }
+            version => Err(format!("unknown settings schema {version}")),
+        }?;
+        settings.schema_version = SCHEMA_VERSION;
+        Ok(())
+    }
+
+    /// Writes to a temporary file and renames it, so a crash mid-save cannot leave a half-written config.
     pub fn save(&self) -> ZentraResult<()> {
         self.validate()?;
         let path = Self::path()?;
@@ -105,9 +159,14 @@ impl Settings {
             fs::create_dir_all(parent)
                 .map_err(|error| ZentraError::Config(format!("could not create config directory: {error}")))?;
         }
-        let content = self.to_toml().map_err(|error| ZentraError::Config(error.to_string()))?;
-        fs::write(&path, content)
-            .map_err(|error| ZentraError::Config(format!("could not write {}: {error}", path.display())))
+        let mut settings = self.clone();
+        settings.schema_version = SCHEMA_VERSION;
+        let content = settings.to_toml().map_err(|error| ZentraError::Config(error.to_string()))?;
+        let temp = path.with_extension("toml.tmp");
+        fs::write(&temp, content)
+            .map_err(|error| ZentraError::Config(format!("could not write {}: {error}", temp.display())))?;
+        fs::rename(&temp, &path)
+            .map_err(|error| ZentraError::Config(format!("could not replace {}: {error}", path.display())))
     }
 
     pub fn path() -> ZentraResult<PathBuf> {
@@ -116,15 +175,20 @@ impl Settings {
     }
 
     pub fn validate(&self) -> ZentraResult<()> {
+        self.validate_fields()?;
+        for layout in &self.layouts { layout.validate()?; }
+        if !self.active_layout.is_empty() && !self.available_layouts().iter().any(|layout| layout.id == self.active_layout) {
+            return Err(ZentraError::Config("active_layout does not match an available layout".into()));
+        }
+        Ok(())
+    }
+
+    fn validate_fields(&self) -> ZentraResult<()> {
         if self.overlay_opacity > 100 {
             return Err(ZentraError::Config("overlay_opacity must be between 0 and 100".into()));
         }
         if self.zone_gap > 200 {
             return Err(ZentraError::Config("zone_gap must be between 0 and 200".into()));
-        }
-        for layout in &self.layouts { layout.validate()?; }
-        if !self.active_layout.is_empty() && !self.available_layouts().iter().any(|layout| layout.id == self.active_layout) {
-            return Err(ZentraError::Config("active_layout does not match an available layout".into()));
         }
         Ok(())
     }
@@ -187,5 +251,47 @@ mod tests {
         let decoded = Settings::from_toml(&settings.to_toml().unwrap()).unwrap();
         assert_eq!(decoded.gesture.modifier, Modifier::Shift);
         assert_eq!(decoded.overlay_opacity, 82);
+    }
+
+    fn custom_layout(id: &str) -> Layout {
+        Layout {
+            id: id.into(),
+            name: id.into(),
+            monitor: "primary".into(),
+            zones: crate::zones::engine::ZoneEngine::rows(&[1.0, 1.0]),
+        }
+    }
+
+    #[test]
+    fn recovers_valid_layouts_when_one_layout_is_damaged() {
+        let settings = Settings { layouts: vec![custom_layout("good")], ..Settings::default() };
+        let mut table: toml::Table = settings.to_toml().unwrap().parse().unwrap();
+        let mut broken = toml::Table::new();
+        broken.insert("id".into(), toml::Value::String("broken".into()));
+        table.get_mut("layouts").unwrap().as_array_mut().unwrap().push(toml::Value::Table(broken));
+
+        let (recovered, warnings) = Settings::parse_recovering(&toml::to_string(&table).unwrap()).unwrap();
+        assert_eq!(recovered.layouts.len(), 1);
+        assert_eq!(recovered.layouts[0].id, "good");
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn resets_unknown_active_layout_to_default() {
+        let settings = Settings { active_layout: "missing".into(), ..Settings::default() };
+        let (recovered, warnings) = Settings::parse_recovering(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(recovered.active_layout, "columns-2");
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn rejects_files_from_a_newer_schema_without_overwriting_them() {
+        let settings = Settings { schema_version: SCHEMA_VERSION + 1, ..Settings::default() };
+        assert!(Settings::parse_recovering(&toml::to_string(&settings).unwrap()).is_err());
+    }
+
+    #[test]
+    fn garbage_file_is_reported_as_an_error() {
+        assert!(Settings::parse_recovering("this is [not toml").is_err());
     }
 }
