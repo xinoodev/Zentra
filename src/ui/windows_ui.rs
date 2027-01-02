@@ -6,7 +6,7 @@ use gpui::{App, Bounds, Context, FocusHandle, KeyDownEvent, MouseDownEvent, Mous
 use gpui::MouseButton as GpuiMouseButton;
 use gpui_platform::application;
 
-use crate::config::{Modifier, MouseButton, Settings, Spacing};
+use crate::config::{GestureSettings, ModifierKeys, MouseButton, Settings, Spacing};
 use crate::geometry::{NormalizedRect, Rect};
 use crate::platform::windows::{monitors, zone_target};
 use crate::ui::zone_editor;
@@ -26,7 +26,8 @@ const WHEEL_LINE_HEIGHT: f32 = 40.0;
 struct ZentraUi {
     settings: Settings,
     layouts: Vec<Layout>,
-    gesture: SharedString,
+    /// Result of the last gesture test: what was pressed, and whether it matched the configured gesture.
+    gesture_test: Option<String>,
     config_path: SharedString,
     /// Layout chosen in the picker; choosing it also activates and saves it.
     selected: String,
@@ -463,6 +464,89 @@ impl ZentraUi {
         self.set_status(result, "Spacing updated", "Could not save spacing", cx);
     }
 
+    /// Activation gesture editor: modifier keys, mouse button, conflict hint and a test area.
+    /// Every change is saved immediately.
+    fn gesture_controls(&self, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
+        let gesture = &self.settings.gesture;
+        let keys = gesture.keys;
+        type ModifierToggle = fn(&mut ModifierKeys);
+        let modifiers: [(&'static str, &'static str, bool, ModifierToggle); 4] = [
+            ("gesture-ctrl", "Ctrl", keys.ctrl, |k| k.ctrl = !k.ctrl),
+            ("gesture-alt", "Alt", keys.alt, |k| k.alt = !k.alt),
+            ("gesture-shift", "Shift", keys.shift, |k| k.shift = !k.shift),
+            ("gesture-win", "Win", keys.win, |k| k.win = !k.win),
+        ];
+        let buttons = [
+            ("gesture-button-left", "Left click", MouseButton::Left),
+            ("gesture-button-right", "Right click", MouseButton::Right),
+            ("gesture-button-middle", "Middle click", MouseButton::Middle),
+        ];
+        let conflict = gesture_conflict(gesture);
+        div().rounded_md().bg(rgb(0x172638)).p_4().flex().flex_col().gap_3()
+            .child(div().text_lg().child(gesture_label(&self.settings)))
+            .child(div().flex().flex_wrap().gap_2()
+                .children(modifiers.into_iter().map(|(id, label, active, toggle)| {
+                    button(id, label, active)
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_gesture_key(toggle, cx)))
+                })))
+            .child(div().flex().flex_wrap().gap_2()
+                .children(buttons.into_iter().map(|(id, label, button_kind)| {
+                    button(id, label, gesture.mouse_button == button_kind)
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_gesture_button(button_kind, cx)))
+                })))
+            .children(conflict.map(|text| div().text_sm().text_color(rgb(0xF2C14E)).child(format!("Possible conflict: {text}"))))
+            .child(div().id("gesture-test").h(px(64.0)).rounded_md().border_1().border_color(rgb(0x3B526D)).bg(rgb(0x0A111B))
+                .flex().items_center().justify_center().text_sm().text_color(rgb(0x91A3B8)).cursor_pointer()
+                .child("Press the gesture here to test it")
+                .on_mouse_down(GpuiMouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| this.test_gesture(MouseButton::Left, event.modifiers, cx)))
+                .on_mouse_down(GpuiMouseButton::Right, cx.listener(|this, event: &MouseDownEvent, _, cx| this.test_gesture(MouseButton::Right, event.modifiers, cx)))
+                .on_mouse_down(GpuiMouseButton::Middle, cx.listener(|this, event: &MouseDownEvent, _, cx| this.test_gesture(MouseButton::Middle, event.modifiers, cx))))
+            .children(self.gesture_test.clone().map(|result| div().text_sm().child(result)))
+            .child(div().flex().child(button("gesture-restore", "Restore default gesture", false)
+                .on_click(cx.listener(|this, _, _, cx| this.save_gesture(GestureSettings::default(), cx)))))
+            .child(div().text_sm().text_color(rgb(0x91A3B8)).child("Hold the modifier keys and mouse button, move the window, then release to snap."))
+            .id("gesture-controls")
+    }
+
+    /// Flips one modifier key. The last selected key cannot be removed, because a gesture needs one.
+    fn toggle_gesture_key(&mut self, toggle: fn(&mut ModifierKeys), cx: &mut Context<Self>) {
+        let mut gesture = self.settings.gesture.clone();
+        toggle(&mut gesture.keys);
+        if gesture.keys.is_empty() {
+            self.status = "Keep at least one modifier key.".into();
+            cx.notify();
+            return;
+        }
+        self.save_gesture(gesture, cx);
+    }
+
+    fn set_gesture_button(&mut self, button: MouseButton, cx: &mut Context<Self>) {
+        let mut gesture = self.settings.gesture.clone();
+        gesture.mouse_button = button;
+        self.save_gesture(gesture, cx);
+    }
+
+    fn save_gesture(&mut self, gesture: GestureSettings, cx: &mut Context<Self>) {
+        let mut next = self.settings.clone();
+        next.gesture = gesture;
+        let result = self.commit(next);
+        self.gesture_test = None;
+        self.set_status(result, "Gesture saved", "Could not save gesture", cx);
+    }
+
+    /// Checks a mouse press in the test area against the configured gesture, using the same key rule as the hook.
+    fn test_gesture(&mut self, button: MouseButton, modifiers: gpui::Modifiers, cx: &mut Context<Self>) {
+        let gesture = &self.settings.gesture;
+        let held = gesture.keys.held(modifiers.control, modifiers.alt, modifiers.shift, modifiers.platform);
+        let label = gesture_label(&self.settings);
+        self.gesture_test = Some(if button == gesture.mouse_button && held {
+            format!("Detected: {label} works.")
+        } else {
+            format!("Not detected: expected {label}.")
+        });
+        cx.notify();
+    }
+
     fn set_status(&mut self, result: Result<(), String>, success: &str, failure: &str, cx: &mut Context<Self>) {
         self.status = match result {
             Ok(()) => success.into(),
@@ -873,9 +957,7 @@ impl Render for ZentraUi {
                     .child(div().text_sm().text_color(rgb(0x91A3B8)).child("Native window zoning for Windows")))
                 .child(div().rounded_md().bg(rgb(0x203A54)).px_3().py_2().text_sm().child("Single process")))
             .child(div().text_base().child("Activation gesture"))
-            .child(div().rounded_md().bg(rgb(0x172638)).p_4().flex().flex_col().gap_2()
-                .child(div().text_lg().child(self.gesture.clone()))
-                .child(div().text_sm().text_color(rgb(0x91A3B8)).child("Hold the modifier and mouse button, move the window, then release to snap.")))
+            .child(self.gesture_controls(cx))
             .child(div().text_base().child(format!("Layout · active: {active_name}")))
             .child(div().flex().gap_2()
                 .child(div().id("tab-default")
@@ -914,25 +996,32 @@ impl Render for ZentraUi {
             .child(div().rounded_md().bg(rgb(0x172638)).p_4().flex().flex_col().gap_2()
                 .child(div().text_xs().text_color(rgb(0x91A3B8)).child("Settings file"))
                 .child(div().text_xs().text_color(rgb(0x9FB0C4)).child(self.config_path.clone())))
-            .child(div().text_xs().text_color(rgb(0x91A3B8)).child("Gesture and overlay editing are not yet exposed in this build."))))
+            .child(div().text_xs().text_color(rgb(0x91A3B8)).child("Overlay settings are not yet exposed in this build."))))
             .children(scrollbar)
     }
 }
 
 fn gesture_label(settings: &Settings) -> String {
-    let modifier = match settings.gesture.modifier {
-        Modifier::Shift => "Shift", Modifier::Ctrl => "Ctrl", Modifier::Alt => "Alt",
-        Modifier::CtrlShift => "Ctrl + Shift", Modifier::AltShift => "Alt + Shift",
-        Modifier::CtrlAlt => "Ctrl + Alt", Modifier::Win => "Win",
-    };
     let button = match settings.gesture.mouse_button {
         MouseButton::Left => "Left click", MouseButton::Right => "Right click", MouseButton::Middle => "Middle click",
     };
-    format!("{modifier} + {button}")
+    format!("{} + {button}", settings.gesture.keys.label())
+}
+
+/// Well-known Windows/Explorer and browser bindings that overlap with the gesture.
+/// Other applications can bind anything, so this list cannot be exhaustive.
+fn gesture_conflict(gesture: &GestureSettings) -> Option<&'static str> {
+    let keys = gesture.keys;
+    match (gesture.mouse_button, keys.ctrl, keys.shift, keys.alt) {
+        (MouseButton::Middle, _, _, _) => Some("middle click opens links in a new tab and starts autoscroll"),
+        (MouseButton::Right, false, true, false) => Some("Shift + right click opens the extended Explorer menu"),
+        (MouseButton::Left, false, true, false) => Some("Shift + click selects a range in Explorer and lists"),
+        (MouseButton::Left, true, false, false) => Some("Ctrl + click multi-selects in Explorer and opens links in a new tab"),
+        _ => None,
+    }
 }
 
 pub fn run(settings: Settings, config_path: String, notices: Vec<String>) {
-    let gesture: SharedString = gesture_label(&settings).into();
     let layouts = settings.available_layouts();
     let selected = settings.active_layout.clone();
     let config_path: SharedString = config_path.into();
@@ -942,7 +1031,7 @@ pub fn run(settings: Settings, config_path: String, notices: Vec<String>) {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
         }, move |_, cx| cx.new(|cx| ZentraUi {
-            settings: settings.clone(), layouts: layouts.clone(), gesture: gesture.clone(),
+            settings: settings.clone(), layouts: layouts.clone(), gesture_test: None,
             config_path: config_path.clone(), selected: selected.clone(), tab: LayoutTab::Default, status: "".into(),
             scroll: ScrollHandle::new(), thumb_drag: None, smooth_target: None, smooth_running: false, smooth_last_step: None,
             editor: None, preview_rect: Rc::new(Cell::new([0.0; 4])), focus_handle: cx.focus_handle(),

@@ -15,7 +15,7 @@ use windows::Win32::{
     },
 };
 
-use crate::{config::{Modifier, MouseButton, Settings}, overlay, platform::windows::{monitors, snap_window_to_zone, window, zone_target}, zones::interaction::DragSession};
+use crate::{config::{ModifierKeys, MouseButton, Settings}, overlay, platform::windows::{monitors, snap_window_to_zone, window, zone_target}, zones::interaction::DragSession};
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -99,7 +99,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     let y = info.pt.y;
     let button = settings.gesture.mouse_button;
 
-    if is_button_down(event, button) && modifier_down(settings.gesture.modifier) {
+    if is_button_down(event, button) && modifier_down(settings.gesture.keys) {
         // A press while a previous drag is still tracked means its button-up was
         // lost, so end that stale drag before starting a new one.
         end_stale_drag();
@@ -132,20 +132,12 @@ fn key_down(key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bo
     unsafe { GetAsyncKeyState(key.0 as i32) < 0 }
 }
 
-fn modifier_down(modifier: Modifier) -> bool {
+fn modifier_down(keys: ModifierKeys) -> bool {
     let shift = key_down(VK_SHIFT) || key_down(VK_LSHIFT) || key_down(VK_RSHIFT);
     let ctrl = key_down(VK_CONTROL);
     let alt = key_down(VK_MENU) || key_down(VK_LMENU) || key_down(VK_RMENU);
     let win = key_down(VK_LWIN) || key_down(VK_RWIN);
-    match modifier {
-        Modifier::Shift => shift,
-        Modifier::Ctrl => ctrl,
-        Modifier::Alt => alt,
-        Modifier::CtrlShift => ctrl && shift,
-        Modifier::AltShift => alt && shift,
-        Modifier::CtrlAlt => ctrl && alt,
-        Modifier::Win => win,
-    }
+    keys.held(ctrl, alt, shift, win)
 }
 
 fn begin_drag(x: i32, y: i32) -> Option<()> {

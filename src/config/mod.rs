@@ -16,6 +16,22 @@ pub enum Modifier {
     Win,
 }
 
+impl Modifier {
+    /// Key set of a schema 2 modifier name.
+    fn keys(self) -> ModifierKeys {
+        let (ctrl, alt, shift, win) = match self {
+            Modifier::Shift => (false, false, true, false),
+            Modifier::Ctrl => (true, false, false, false),
+            Modifier::Alt => (false, true, false, false),
+            Modifier::CtrlShift => (true, false, true, false),
+            Modifier::AltShift => (false, true, true, false),
+            Modifier::CtrlAlt => (true, true, false, false),
+            Modifier::Win => (false, false, false, true),
+        };
+        ModifierKeys { ctrl, alt, shift, win }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MouseButton {
@@ -25,12 +41,60 @@ pub enum MouseButton {
     Middle,
 }
 
+/// Modifier keys that must be held for the gesture. Any combination works, but at least one is required.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModifierKeys {
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub alt: bool,
+    #[serde(default)]
+    pub shift: bool,
+    #[serde(default)]
+    pub win: bool,
+}
+
+impl Default for ModifierKeys {
+    fn default() -> Self {
+        Self { ctrl: false, alt: false, shift: true, win: false }
+    }
+}
+
+impl ModifierKeys {
+    /// True when no key is selected, which is never a valid gesture.
+    pub fn is_empty(&self) -> bool {
+        !(self.ctrl || self.alt || self.shift || self.win)
+    }
+
+    /// True when every selected key is held. Other keys may be held too.
+    pub fn held(&self, ctrl: bool, alt: bool, shift: bool, win: bool) -> bool {
+        !self.is_empty()
+            && (!self.ctrl || ctrl)
+            && (!self.alt || alt)
+            && (!self.shift || shift)
+            && (!self.win || win)
+    }
+
+    /// Human-readable list such as "Ctrl + Shift".
+    pub fn label(&self) -> String {
+        [(self.ctrl, "Ctrl"), (self.alt, "Alt"), (self.shift, "Shift"), (self.win, "Win")]
+            .into_iter()
+            .filter(|(selected, _)| *selected)
+            .map(|(_, name)| name)
+            .collect::<Vec<_>>()
+            .join(" + ")
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GestureSettings {
     #[serde(default)]
-    pub modifier: Modifier,
+    pub keys: ModifierKeys,
     #[serde(default)]
     pub mouse_button: MouseButton,
+    /// Schema 2 stored one modifier name here. Read only to migrate it into `keys`, never written back.
+    #[serde(default, skip_serializing)]
+    pub modifier: Option<Modifier>,
 }
 
 /// Space in pixels used when snapping windows into a layout.
@@ -74,7 +138,7 @@ fn default_opacity() -> u8 { 82 }
 fn default_active_layout() -> String { "columns-2".into() }
 
 /// Version of the settings file format. Bump it when the format changes and add a migration in `Settings::migrate`.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -173,7 +237,14 @@ impl Settings {
     fn migrate(settings: &mut Self) -> Result<(), String> {
         match settings.schema_version {
             0 => Err("settings schema_version 0 is not supported".into()),
-            1 | 2 => Ok(()),
+            1 | 2 => {
+                // Schema 2 stored the gesture modifier as one name; schema 3 stores a set of keys.
+                if let Some(modifier) = settings.gesture.modifier.take() {
+                    settings.gesture.keys = modifier.keys();
+                }
+                Ok(())
+            }
+            SCHEMA_VERSION => Ok(()),
             version if version > SCHEMA_VERSION => {
                 Err(format!("settings were written by a newer version (schema {version})"))
             }
@@ -218,6 +289,9 @@ impl Settings {
     fn validate_fields(&self) -> ZentraResult<()> {
         if self.overlay_opacity > 100 {
             return Err(ZentraError::Config("overlay_opacity must be between 0 and 100".into()));
+        }
+        if self.gesture.keys.is_empty() {
+            return Err(ZentraError::Config("the gesture needs at least one modifier key".into()));
         }
         for (id, spacing) in &self.layout_spacing {
             if spacing.gap > 200 || spacing.margin > 200 {
@@ -269,9 +343,16 @@ mod tests {
     }
 
     #[test]
+    fn schema_2_modifier_name_migrates_to_key_set() {
+        let (settings, _) = Settings::parse_recovering("schema_version = 2\n[gesture]\nmodifier = \"ctrl_shift\"\n").unwrap();
+        assert_eq!(settings.gesture.keys, ModifierKeys { ctrl: true, alt: false, shift: true, win: false });
+        assert!(!toml::to_string(&settings).unwrap().contains("modifier"));
+    }
+
+    #[test]
     fn defaults_to_shift_left_click_and_two_columns() {
         let settings = Settings::default();
-        assert_eq!(settings.gesture.modifier, Modifier::Shift);
+        assert_eq!(settings.gesture.keys, ModifierKeys::default());
         assert_eq!(settings.gesture.mouse_button, MouseButton::Left);
         assert_eq!(settings.active_zones().len(), 2);
     }
@@ -300,7 +381,7 @@ mod tests {
     fn settings_round_trip() {
         let settings = Settings::default();
         let decoded = Settings::from_toml(&settings.to_toml().unwrap()).unwrap();
-        assert_eq!(decoded.gesture.modifier, Modifier::Shift);
+        assert_eq!(decoded.gesture.keys, ModifierKeys::default());
         assert_eq!(decoded.overlay_opacity, 82);
     }
 

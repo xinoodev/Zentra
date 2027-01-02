@@ -1,5 +1,5 @@
 # Zentra user configuration schema
-schema_version = 2
+schema_version = 3
 start_with_windows = false
 show_zone_overlay = true
 overlay_opacity = 82
@@ -15,7 +15,11 @@ margin = 0
 # A [[layouts]] entry with the same id replaces the predefined one.
 
 [gesture]
-modifier = "shift"
+[gesture.keys]
+shift = true
+ctrl = false
+alt = false
+win = false
 mouse_button = "left"
 
 [[layouts]]
