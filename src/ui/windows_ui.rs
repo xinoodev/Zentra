@@ -599,8 +599,8 @@ impl ZentraUi {
         let imported = std::fs::read_to_string(&path)
             .map_err(|error| error.to_string())
             .and_then(|text| crate::zones::layout::import_layout(&text));
-        let mut layout = match imported {
-            Ok(layout) => layout,
+        let (mut layout, spacing) = match imported {
+            Ok(imported) => imported,
             Err(error) => return self.set_status(Err(error), "", "Import failed", cx),
         };
         // A fresh id so an import never overwrites an existing layout.
@@ -609,6 +609,7 @@ impl ZentraUi {
         let name = layout.name.clone();
         let mut next = self.settings.clone();
         next.layouts.push(layout);
+        next.layout_spacing.insert(id.clone(), spacing);
         let result = self.commit(next);
         if result.is_ok() {
             self.selected = id;
@@ -630,7 +631,8 @@ impl ZentraUi {
             .add_filter("TOML", &["toml"])
             .set_file_name(&file_name)
             .save_file() else { return };
-        let result = crate::zones::layout::export_layout(&layout)
+        let spacing = self.settings.spacing_for(&layout.id);
+        let result = crate::zones::layout::export_layout(&layout, spacing)
             .and_then(|text| std::fs::write(&path, text).map_err(|error| error.to_string()));
         self.set_status(result, "Layout exported.", "Export failed", cx);
     }

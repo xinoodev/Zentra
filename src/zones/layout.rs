@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::config::Spacing;
 use crate::geometry::NormalizedRect;
 use crate::error::{ZentraError, ZentraResult};
 
@@ -57,22 +58,25 @@ impl Layout {
     }
 }
 
-/// A single exported layout. `deny_unknown_fields` plus the required `layout` table keep whole
-/// settings files (which also contain `layouts`) from being accepted as a layout file.
+/// A single exported layout plus its gap and margin. `deny_unknown_fields` plus the required
+/// `layout` table keep whole settings files (which also contain `layouts`) from being accepted.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LayoutFile {
     layout: Layout,
+    /// Optional so files exported before spacing was stored still import (with no spacing).
+    #[serde(default)]
+    spacing: Spacing,
 }
 
-/// Serializes one layout into a TOML document that `import_layout` can read back.
-pub fn export_layout(layout: &Layout) -> Result<String, String> {
-    let file = LayoutFile { layout: layout.clone() };
+/// Serializes one layout and its spacing into a TOML document that `import_layout` can read back.
+pub fn export_layout(layout: &Layout, spacing: Spacing) -> Result<String, String> {
+    let file = LayoutFile { layout: layout.clone(), spacing };
     toml::to_string_pretty(&file).map_err(|error| error.to_string())
 }
 
-/// Parses and validates a single-layout TOML document.
-pub fn import_layout(input: &str) -> Result<Layout, String> {
+/// Parses and validates a single-layout TOML document, returning the layout and its spacing.
+pub fn import_layout(input: &str) -> Result<(Layout, Spacing), String> {
     let file: LayoutFile = toml::from_str(input).map_err(|error| format!("not a Zentra layout file: {error}"))?;
     let mut layout = file.layout;
     layout.name = layout.name.trim().to_string();
@@ -80,7 +84,10 @@ pub fn import_layout(input: &str) -> Result<Layout, String> {
         return Err("the layout has no name".into());
     }
     layout.validate().map_err(|error| format!("layout '{}': {error}", layout.name))?;
-    Ok(layout)
+    if file.spacing.gap > 200 || file.spacing.margin > 200 {
+        return Err(format!("layout '{}': spacing must be between 0 and 200", layout.name));
+    }
+    Ok((layout, file.spacing))
 }
 
 #[cfg(test)]
@@ -90,9 +97,11 @@ mod tests {
     #[test]
     fn exported_layout_round_trips_through_import() {
         let layout = &Layout::predefined()[0];
-        let imported = import_layout(&export_layout(layout).unwrap()).unwrap();
+        let spacing = Spacing { gap: 12, margin: 8 };
+        let (imported, imported_spacing) = import_layout(&export_layout(layout, spacing).unwrap()).unwrap();
         assert_eq!(imported.name, layout.name);
         assert_eq!(imported.zones.len(), layout.zones.len());
+        assert_eq!(imported_spacing, spacing);
     }
 
     #[test]
