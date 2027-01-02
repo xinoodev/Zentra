@@ -7,7 +7,8 @@ use gpui::MouseButton as GpuiMouseButton;
 use gpui_platform::application;
 
 use crate::config::{Modifier, MouseButton, Settings};
-use crate::geometry::NormalizedRect;
+use crate::geometry::{NormalizedRect, Rect};
+use crate::platform::windows::{monitors, zone_target};
 use crate::ui::zone_editor;
 use crate::zones::editor::{self, SplitAxis};
 use crate::zones::layout::Layout;
@@ -180,6 +181,29 @@ enum LayoutTab {
     Custom,
 }
 
+/// Work area of the primary monitor, used to scale the preview to real pixels.
+fn primary_work_area() -> Rect {
+    monitors::enumerate().into_iter().find(|m| m.is_primary)
+        .map(|m| m.work_area)
+        .unwrap_or(Rect { left: 0, top: 0, right: 1920, bottom: 1080 })
+}
+
+/// Fractions `[x, y, width, height]` of the work area that `zone` occupies once gap and margin apply.
+fn preview_fraction(zone: NormalizedRect, work: Rect, gap: u32, margin: u32) -> [f32; 4] {
+    match zone_target(zone, work, gap, margin) {
+        Some(target) => {
+            let (ww, wh) = (work.width() as f32, work.height() as f32);
+            [
+                (target.left - work.left) as f32 / ww,
+                (target.top - work.top) as f32 / wh,
+                target.width() as f32 / ww,
+                target.height() as f32 / wh,
+            ]
+        }
+        None => [zone.x, zone.y, zone.width, zone.height],
+    }
+}
+
 /// Small preview of a layout: each zone is drawn at its relative position.
 fn thumbnail(zones: &[NormalizedRect], width: f32, height: f32) -> gpui::Div {
     div().relative().flex_shrink_0().w(px(width)).h(px(height)).rounded_sm().bg(rgb(0x0A111B))
@@ -341,15 +365,15 @@ impl ZentraUi {
             .child(div().text_sm().text_color(rgb(0xC5D3E3))
                 .child(format!("Gap {} px", self.settings.zone_gap)))
             .child(button("spacing-gap-less", "Gap −", false)
-                .on_click(cx.listener(|this, _, _, cx| this.adjust_spacing(false, -2, cx))))
+                .on_click(cx.listener(|this, _, _, cx| this.adjust_spacing(false, -1, cx))))
             .child(button("spacing-gap-more", "Gap +", false)
-                .on_click(cx.listener(|this, _, _, cx| this.adjust_spacing(false, 2, cx))))
+                .on_click(cx.listener(|this, _, _, cx| this.adjust_spacing(false, 1, cx))))
             .child(div().text_sm().text_color(rgb(0xC5D3E3))
                 .child(format!("Margin {} px", self.settings.zone_margin)))
             .child(button("spacing-margin-less", "Margin −", false)
-                .on_click(cx.listener(|this, _, _, cx| this.adjust_spacing(true, -2, cx))))
+                .on_click(cx.listener(|this, _, _, cx| this.adjust_spacing(true, -1, cx))))
             .child(button("spacing-margin-more", "Margin +", false)
-                .on_click(cx.listener(|this, _, _, cx| this.adjust_spacing(true, 2, cx))))
+                .on_click(cx.listener(|this, _, _, cx| this.adjust_spacing(true, 1, cx))))
     }
 
     /// Changes the global gap or margin by `delta` pixels and applies it immediately.
@@ -634,11 +658,14 @@ impl Render for ZentraUi {
                 .map(|layout| (layout.zones.clone(), None)),
         };
         let preview = shown.map(|(zones, selected)| {
+            let (gap, margin) = (self.settings.zone_gap, self.settings.zone_margin);
+            let work = primary_work_area();
             let zone_views = zones.iter().enumerate().map(|(index, zone)| {
                 let highlighted = selected == Some(index);
+                let [x, y, w, h] = preview_fraction(*zone, work, gap, margin);
                 div().absolute()
-                    .left(relative(zone.x)).top(relative(zone.y))
-                    .w(relative(zone.width)).h(relative(zone.height))
+                    .left(relative(x)).top(relative(y))
+                    .w(relative(w)).h(relative(h))
                     .p_1().border_1().border_color(rgb(if highlighted { 0x4FA3E0 } else { 0x3B526D })).bg(rgb(0x172638))
                     .rounded_md().flex().items_center().justify_center()
                     .text_color(rgb(0xE8F0FA)).child(format!("{:02}", index + 1))

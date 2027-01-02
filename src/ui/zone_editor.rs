@@ -19,7 +19,7 @@ const RESIZE_STEP: f32 = 0.05;
 const EDGE_EPSILON: f32 = 1e-4;
 const MAX_NAME_CHARS: usize = 40;
 /// Step and upper bound for the gap and margin controls; `validate_fields` caps both at 200.
-const SPACING_STEP: i32 = 2;
+const SPACING_STEP: i32 = 1;
 const MAX_SPACING: i32 = 200;
 
 #[derive(Clone, Copy)]
