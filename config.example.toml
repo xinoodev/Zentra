@@ -1,10 +1,14 @@
 # Zentra user configuration schema
-schema_version = 1
+schema_version = 2
 start_with_windows = false
 show_zone_overlay = true
 overlay_opacity = 82
-zone_gap = 0
 active_layout = "columns-2"
+
+# Gap and margin are stored per layout (0-200 px).
+[layout_spacing."columns-2"]
+gap = 0
+margin = 0
 
 # Predefined layouts (no need to define them): columns-2, columns-3, columns-wide-narrow,
 # rows-2, rows-large-small, grid-2x2, focus-and-stack, main-and-sidebars.

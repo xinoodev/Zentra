@@ -6,7 +6,7 @@ use gpui::{App, Bounds, Context, FocusHandle, KeyDownEvent, MouseDownEvent, Mous
 use gpui::MouseButton as GpuiMouseButton;
 use gpui_platform::application;
 
-use crate::config::{Modifier, MouseButton, Settings};
+use crate::config::{Modifier, MouseButton, Settings, Spacing};
 use crate::geometry::{NormalizedRect, Rect};
 use crate::platform::windows::{monitors, zone_target};
 use crate::ui::zone_editor;
@@ -52,6 +52,9 @@ struct ZentraUi {
     /// Receives arrow and digit keys while a gap or margin value is focused.
     spacing_focus_handle: FocusHandle,
     spacing_focus: Option<zone_editor::SpacingKind>,
+    /// Drives the caret shown after the focused gap or margin value.
+    spacing_caret_on: bool,
+    _spacing_blink: Option<Task<()>>,
     rename: Option<Rename>,
 }
 
@@ -72,6 +75,8 @@ struct Editor {
     /// `None` for a new layout; otherwise the id of the custom layout being edited.
     id: Option<String>,
     zones: Vec<NormalizedRect>,
+    /// Gap and margin of the layout; stored under its id when saved.
+    spacing: Spacing,
     selected: Option<usize>,
     drag: Option<DividerDrag>,
     error: Option<String>,
@@ -95,8 +100,8 @@ enum EditAction {
 }
 
 impl Editor {
-    fn new(id: Option<String>, zones: Vec<NormalizedRect>) -> Self {
-        Self { id, zones, selected: Some(0), drag: None, error: None }
+    fn new(id: Option<String>, zones: Vec<NormalizedRect>, spacing: Spacing) -> Self {
+        Self { id, zones, spacing, selected: Some(0), drag: None, error: None }
     }
 
     /// Replaces the zones only if the result still tiles the area; otherwise keeps the previous zones.
@@ -278,9 +283,10 @@ impl ZentraUi {
         self.editor = Some(match existing {
             Some(id) => {
                 let zones = self.settings.layouts.iter().find(|l| l.id == id).map(|l| l.zones.clone()).unwrap_or_default();
-                Editor::new(Some(id), zones)
+                let spacing = self.settings.spacing_for(&id);
+                Editor::new(Some(id), zones, spacing)
             }
-            None => Editor::new(None, vec![NormalizedRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }]),
+            None => Editor::new(None, vec![NormalizedRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }], Spacing::default()),
         });
         cx.notify();
     }
@@ -332,6 +338,7 @@ impl ZentraUi {
         let layout = Layout { id: id.clone(), name, monitor: "primary".into(), zones: ed.zones.clone() };
 
         let mut next = self.settings.clone();
+        next.layout_spacing.insert(id.clone(), ed.spacing);
         match next.layouts.iter_mut().find(|l| l.id == id) {
             Some(slot) => *slot = layout,
             None => next.layouts.push(layout),
@@ -362,29 +369,53 @@ impl ZentraUi {
         Ok(())
     }
 
-    /// Gap and margin values that can be clicked, then edited with arrows or digits.
+    /// Gap and margin controls. They edit the custom layout open in the editor, otherwise the selected layout.
     fn spacing_controls(&self, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
+        let spacing = self.spacing_target();
         div().id("spacing-controls").flex().flex_wrap().items_center().gap_2()
             .track_focus(&self.spacing_focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.spacing_key(event, cx)))
-            .child(self.spacing_value("spacing-gap", "Gap", self.settings.zone_gap, zone_editor::SpacingKind::Gap, cx))
-            .child(self.spacing_value("spacing-margin", "Margin", self.settings.zone_margin, zone_editor::SpacingKind::Margin, cx))
+            .child(self.spacing_value("spacing-gap", "Gap", spacing.gap, zone_editor::SpacingKind::Gap, cx))
+            .child(self.spacing_value("spacing-margin", "Margin", spacing.margin, zone_editor::SpacingKind::Margin, cx))
+    }
+
+    fn spacing_target(&self) -> Spacing {
+        match self.editor.as_ref() {
+            Some(ed) => ed.spacing,
+            None => self.settings.spacing_for(&self.selected),
+        }
     }
 
     fn spacing_value(&self, id: &'static str, label: &'static str, value: u32, kind: zone_editor::SpacingKind, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
         let focused = self.spacing_focus == Some(kind);
+        let caret = if focused && self.spacing_caret_on { "|" } else { "" };
         div().id(id)
             .rounded_md().px_3().py_1().text_sm().cursor_pointer()
             .border_1().border_color(rgb(if focused { 0x4FA3E0 } else { 0x203A54 }))
             .bg(rgb(if focused { 0x2F6FA8 } else { 0x172638 }))
             .text_color(rgb(0xFFFFFF))
             .hover(|style| style.bg(rgb(0x3B82C4)))
-            .child(format!("{label} {value} px"))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.spacing_focus = Some(kind);
-                window.focus(&this.spacing_focus_handle, cx);
-                cx.notify();
-            }))
+            .child(format!("{label} {value} px{caret}"))
+            .on_click(cx.listener(move |this, _, window, cx| this.focus_spacing(kind, window, cx)))
+    }
+
+    fn focus_spacing(&mut self, kind: zone_editor::SpacingKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.spacing_focus = Some(kind);
+        window.focus(&self.spacing_focus_handle, cx);
+        self.spacing_caret_on = true;
+        self._spacing_blink = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CARET_BLINK_INTERVAL).await;
+                let alive = this.update(cx, |this, cx| {
+                    this.spacing_caret_on = !this.spacing_caret_on;
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
     }
 
     /// Edits the focused gap or margin with arrows (±1) and digits; Escape releases the value.
@@ -393,21 +424,45 @@ impl ZentraUi {
         let keystroke = &event.keystroke;
         if keystroke.key == "escape" {
             self.spacing_focus = None;
+            self._spacing_blink = None;
             cx.notify();
             return;
         }
         if keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform {
             return;
         }
-        let margin = kind == zone_editor::SpacingKind::Margin;
-        let current = if margin { self.settings.zone_margin } else { self.settings.zone_gap };
+        let spacing = self.spacing_target();
+        let current = match kind {
+            zone_editor::SpacingKind::Gap => spacing.gap,
+            zone_editor::SpacingKind::Margin => spacing.margin,
+        };
         let Some(value) = zone_editor::edit_spacing(current, &keystroke.key, keystroke.key_char.as_deref()) else { return };
+        self.spacing_caret_on = true;
         if value == current { return }
+        self.set_spacing(kind, value, cx);
+    }
+
+    /// Writes one spacing value: into the open editor, or into the selected layout when no editor is open.
+    fn set_spacing(&mut self, kind: zone_editor::SpacingKind, value: u32, cx: &mut Context<Self>) {
+        if let Some(ed) = self.editor.as_mut() {
+            match kind {
+                zone_editor::SpacingKind::Gap => ed.spacing.gap = value,
+                zone_editor::SpacingKind::Margin => ed.spacing.margin = value,
+            }
+            cx.notify();
+            return;
+        }
+        let mut spacing = self.settings.spacing_for(&self.selected);
+        match kind {
+            zone_editor::SpacingKind::Gap => spacing.gap = value,
+            zone_editor::SpacingKind::Margin => spacing.margin = value,
+        }
         let mut next = self.settings.clone();
-        if margin { next.zone_margin = value } else { next.zone_gap = value }
+        next.layout_spacing.insert(self.selected.clone(), spacing);
         let result = self.commit(next);
         self.set_status(result, "Spacing updated", "Could not save spacing", cx);
     }
+
     fn set_status(&mut self, result: Result<(), String>, success: &str, failure: &str, cx: &mut Context<Self>) {
         self.status = match result {
             Ok(()) => success.into(),
@@ -421,6 +476,7 @@ impl ZentraUi {
         let custom_selected = self.settings.layouts.iter().any(|layout| layout.id == self.selected);
         if self.tab == LayoutTab::Custom && !custom_selected { return }
         let Some(source) = self.layouts.iter().find(|layout| layout.id == self.selected).cloned() else { return };
+        let source_id = source.id.clone();
         let copy = Layout {
             id: new_layout_id(),
             name: format!("{} copy", source.name),
@@ -429,6 +485,7 @@ impl ZentraUi {
         };
         let id = copy.id.clone();
         let mut next = self.settings.clone();
+        next.layout_spacing.insert(id.clone(), self.settings.spacing_for(&source_id));
         next.layouts.push(copy);
         let result = self.commit(next);
         if result.is_ok() {
@@ -444,6 +501,7 @@ impl ZentraUi {
         if !self.settings.layouts.iter().any(|layout| layout.id == id) { return }
         let mut next = self.settings.clone();
         next.layouts.retain(|layout| layout.id != id);
+        next.layout_spacing.remove(&id);
         if next.active_layout == id {
             next.active_layout = Settings::default().active_layout;
         }
@@ -674,14 +732,14 @@ impl Render for ZentraUi {
 
         let editing = self.editor.is_some();
         let preview_rect = self.preview_rect.clone();
-        let shown: Option<(Vec<NormalizedRect>, Option<usize>)> = match self.editor.as_ref() {
-            Some(ed) => Some((ed.zones.clone(), ed.selected)),
+        let shown: Option<(Vec<NormalizedRect>, Option<usize>, Spacing)> = match self.editor.as_ref() {
+            Some(ed) => Some((ed.zones.clone(), ed.selected, ed.spacing)),
             None => self.layouts.iter().find(|layout| layout.id == self.selected)
                 .or_else(|| self.layouts.first())
-                .map(|layout| (layout.zones.clone(), None)),
+                .map(|layout| (layout.zones.clone(), None, self.settings.spacing_for(&layout.id))),
         };
-        let preview = shown.map(|(zones, selected)| {
-            let (gap, margin) = (self.settings.zone_gap, self.settings.zone_margin);
+        let preview = shown.map(|(zones, selected, spacing)| {
+            let (gap, margin) = (spacing.gap, spacing.margin);
             let work = primary_work_area();
             let zone_views = zones.iter().enumerate().map(|(index, zone)| {
                 let highlighted = selected == Some(index);
@@ -886,7 +944,7 @@ pub fn run(settings: Settings, config_path: String, notices: Vec<String>) {
             config_path: config_path.clone(), selected: selected.clone(), tab: LayoutTab::Default, status: "".into(),
             scroll: ScrollHandle::new(), thumb_drag: None, smooth_target: None, smooth_running: false, smooth_last_step: None,
             editor: None, preview_rect: Rc::new(Cell::new([0.0; 4])), focus_handle: cx.focus_handle(),
-            spacing_focus_handle: cx.focus_handle(), spacing_focus: None, rename: None,
+            spacing_focus_handle: cx.focus_handle(), spacing_focus: None, spacing_caret_on: true, _spacing_blink: None, rename: None,
             confirm_delete: false, notices: notices.clone(),
         })).detach_and_log_err(cx);
         cx.activate(true);

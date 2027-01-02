@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::{collections::BTreeMap, fs, path::PathBuf};
 
 use crate::{error::{ZentraError, ZentraResult}, zones::layout::Layout};
 
@@ -33,6 +33,17 @@ pub struct GestureSettings {
     pub mouse_button: MouseButton,
 }
 
+/// Space in pixels used when snapping windows into a layout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spacing {
+    /// Space between neighbouring snapped windows.
+    #[serde(default)]
+    pub gap: u32,
+    /// Space between the outermost windows and the work-area edges.
+    #[serde(default)]
+    pub margin: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub schema_version: u32,
@@ -42,11 +53,13 @@ pub struct Settings {
     pub show_zone_overlay: bool,
     #[serde(default = "default_opacity")]
     pub overlay_opacity: u8,
-    /// Space in pixels between neighbouring snapped windows.
+    /// Gap and margin per layout id. Layouts without an entry use no spacing.
     #[serde(default)]
+    pub layout_spacing: BTreeMap<String, Spacing>,
+    /// Schema 1 stored spacing globally. Read only to migrate it into `layout_spacing`, never written back.
+    #[serde(default, skip_serializing)]
     pub zone_gap: u32,
-    /// Space in pixels between the outermost windows and the work-area edges.
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub zone_margin: u32,
     #[serde(default = "default_active_layout")]
     pub active_layout: String,
@@ -61,7 +74,7 @@ fn default_opacity() -> u8 { 82 }
 fn default_active_layout() -> String { "columns-2".into() }
 
 /// Version of the settings file format. Bump it when the format changes and add a migration in `Settings::migrate`.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -70,6 +83,7 @@ impl Default for Settings {
             start_with_windows: false,
             show_zone_overlay: true,
             overlay_opacity: default_opacity(),
+            layout_spacing: BTreeMap::new(),
             zone_gap: 0,
             zone_margin: 0,
             active_layout: "columns-2".into(),
@@ -113,6 +127,7 @@ impl Settings {
         let layouts = table.remove("layouts");
         let mut settings: Self = toml::Value::Table(table).try_into()
             .map_err(|error| format!("invalid settings file: {error}"))?;
+        let from_schema_1 = settings.schema_version == 1;
         Self::migrate(&mut settings)?;
         settings.validate_fields().map_err(|error| error.to_string())?;
 
@@ -130,6 +145,9 @@ impl Settings {
                 }
             }
         }
+        if from_schema_1 {
+            settings.adopt_global_spacing();
+        }
         if !settings.available_layouts().iter().any(|layout| layout.id == settings.active_layout) {
             warnings.push(format!("active layout '{}' not found, using the default", settings.active_layout));
             settings.active_layout = default_active_layout();
@@ -138,12 +156,24 @@ impl Settings {
         Ok((settings, warnings))
     }
 
-    /// Upgrades settings written by older versions. Version 1 is the first format, so nothing to do yet;
-    /// add a branch here when the format changes. Files from newer versions are rejected so they are not overwritten.
+    /// Schema 1 had one global gap and margin. Schema 2 stores them per layout, so the old values are
+    /// copied to every available layout that has no spacing yet. Runs after the layouts are loaded.
+    fn adopt_global_spacing(&mut self) {
+        let legacy = Spacing { gap: self.zone_gap, margin: self.zone_margin };
+        if legacy == Spacing::default() {
+            return;
+        }
+        for layout in self.available_layouts() {
+            self.layout_spacing.entry(layout.id).or_insert(legacy);
+        }
+    }
+
+    /// Upgrades settings written by older versions. Files from newer versions are rejected so they are not overwritten.
+    /// Schema 1 is upgraded to 2 here; its spacing is adopted later in `parse_recovering`.
     fn migrate(settings: &mut Self) -> Result<(), String> {
         match settings.schema_version {
             0 => Err("settings schema_version 0 is not supported".into()),
-            1 => Ok(()),
+            1 | 2 => Ok(()),
             version if version > SCHEMA_VERSION => {
                 Err(format!("settings were written by a newer version (schema {version})"))
             }
@@ -189,13 +219,21 @@ impl Settings {
         if self.overlay_opacity > 100 {
             return Err(ZentraError::Config("overlay_opacity must be between 0 and 100".into()));
         }
-        if self.zone_gap > 200 {
-            return Err(ZentraError::Config("zone_gap must be between 0 and 200".into()));
-        }
-        if self.zone_margin > 200 {
-            return Err(ZentraError::Config("zone_margin must be between 0 and 200".into()));
+        for (id, spacing) in &self.layout_spacing {
+            if spacing.gap > 200 || spacing.margin > 200 {
+                return Err(ZentraError::Config(format!("spacing of layout '{id}' must be between 0 and 200")));
+            }
         }
         Ok(())
+    }
+
+    /// Gap and margin of a layout; layouts without saved spacing use none.
+    pub fn spacing_for(&self, layout_id: &str) -> Spacing {
+        self.layout_spacing.get(layout_id).copied().unwrap_or_default()
+    }
+
+    pub fn active_spacing(&self) -> Spacing {
+        self.spacing_for(&self.active_layout)
     }
 
     /// Predefined layouts followed by user layouts; a user layout with the same `id` replaces the predefined one.
@@ -221,6 +259,14 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_1_global_spacing_moves_to_each_layout() {
+        let (settings, _) = Settings::parse_recovering("schema_version = 1\nzone_gap = 8\nzone_margin = 4\n").unwrap();
+        assert_eq!(settings.schema_version, SCHEMA_VERSION);
+        assert_eq!(settings.spacing_for("columns-2"), Spacing { gap: 8, margin: 4 });
+        assert!(!toml::to_string(&settings).unwrap().contains("zone_gap"));
+    }
 
     #[test]
     fn defaults_to_shift_left_click_and_two_columns() {

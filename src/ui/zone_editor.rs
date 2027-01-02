@@ -3,7 +3,7 @@
 use gpui::{App, Bounds, Context, FocusHandle, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, prelude::*, px, relative, rgb, rgba, size, TaskExt};
 use gpui::MouseButton as GpuiMouseButton;
 
-use crate::config::Settings;
+use crate::config::{Settings, Spacing};
 use crate::geometry::{NormalizedRect, Rect};
 use crate::platform::windows::{monitors, zone_target};
 use crate::ui::windows_ui::{new_layout_id, CARET_BLINK_INTERVAL};
@@ -71,8 +71,8 @@ pub fn open(cx: &mut App, settings: Settings, existing: Option<String>, on_save:
     let bounds = display.as_ref().map(|d| d.bounds())
         .unwrap_or_else(|| Bounds::centered(None, size(px(1280.0), px(720.0)), cx));
     let screen = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-    let gap = settings.zone_gap;
-    let margin = settings.zone_margin;
+    let spacing = settings.spacing_for(&id);
+    let (gap, margin) = (spacing.gap, spacing.margin);
     let initial = zones.clone();
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -385,6 +385,11 @@ impl VisualEditor {
     fn start_name_editing(&mut self, cx: &mut Context<Self>) {
         self.spacing_focus = None;
         self.name_editing = true;
+        self.start_blink(cx);
+    }
+
+    /// Blinks the caret until `stop_name_editing` or a spacing release drops the task.
+    fn start_blink(&mut self, cx: &mut Context<Self>) {
         self.caret_on = true;
         self._blink = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -407,11 +412,11 @@ impl VisualEditor {
         self._blink = None;
     }
 
-    /// Focuses a gap or margin value so arrows and digits edit it.
+    /// Focuses a gap or margin value so arrows and digits edit it, with a blinking caret.
     fn focus_spacing(&mut self, kind: SpacingKind, cx: &mut Context<Self>) {
         self.stop_name_editing();
         self.spacing_focus = Some(kind);
-        cx.notify();
+        self.start_blink(cx);
     }
 
     /// Edits the focused gap or margin value; Escape releases it.
@@ -420,7 +425,9 @@ impl VisualEditor {
         let keystroke = &event.keystroke;
         if keystroke.key == "escape" {
             self.spacing_focus = None;
+            self.stop_name_editing();
         } else if !(keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform) {
+            self.caret_on = true;
             let target = match kind {
                 SpacingKind::Gap => &mut self.gap,
                 SpacingKind::Margin => &mut self.margin,
@@ -430,15 +437,18 @@ impl VisualEditor {
             }
         }
         cx.notify();
-    }    /// Clickable gap or margin value; it turns highlighted while arrows and digits edit it.
+    }
+
+    /// Clickable gap or margin value; it turns highlighted while arrows and digits edit it.
     fn spacing_value(&self, id: &'static str, label: &'static str, value: u32, kind: SpacingKind, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let focused = self.spacing_focus == Some(kind);
+        let caret = if focused && self.caret_on { "|" } else { "" };
         div().id(id)
             .rounded_lg().px_4().py_2().text_sm().font_weight(gpui::FontWeight::MEDIUM)
             .cursor_pointer().border_1().border_color(rgb(if focused { 0x6BB6F0 } else { 0x3B526D }))
             .bg(rgb(if focused { 0x2F7FD0 } else { 0x1B2B40 }))
             .text_color(rgb(0xFFFFFF))
-            .child(format!("{label} {value} px"))
+            .child(format!("{label} {value} px{caret}"))
             .on_click(cx.listener(move |this, _, _, cx| this.focus_spacing(kind, cx)))
     }
 
@@ -466,8 +476,7 @@ impl VisualEditor {
             None => next.layouts.push(layout),
         }
         next.active_layout = self.id.clone();
-        next.zone_gap = self.gap;
-        next.zone_margin = self.margin;
+        next.layout_spacing.insert(self.id.clone(), Spacing { gap: self.gap, margin: self.margin });
         (self.on_save)(next, cx);
         window.remove_window();
     }
