@@ -27,8 +27,12 @@ struct ZentraUi {
     layouts: Vec<Layout>,
     gesture: SharedString,
     config_path: SharedString,
-    /// Layout chosen in the picker; it becomes active only when saved.
+    /// Layout chosen in the picker; choosing it also activates and saves it.
     selected: String,
+    /// Delete was requested and is waiting for confirmation.
+    confirm_delete: bool,
+    /// Configuration problems found while loading, shown until dismissed.
+    notices: Vec<String>,
     tab: LayoutTab,
     status: SharedString,
     scroll: ScrollHandle,
@@ -176,10 +180,22 @@ enum LayoutTab {
     Custom,
 }
 
+/// Small preview of a layout: each zone is drawn at its relative position.
+fn thumbnail(zones: &[NormalizedRect], width: f32, height: f32) -> gpui::Div {
+    div().relative().flex_shrink_0().w(px(width)).h(px(height)).rounded_sm().bg(rgb(0x0A111B))
+        .children(zones.iter().map(|zone| {
+            div().absolute()
+                .left(relative(zone.x)).top(relative(zone.y))
+                .w(relative(zone.width)).h(relative(zone.height))
+                .border_1().border_color(rgb(0x3B526D)).bg(rgb(0x172638))
+        }))
+}
+
 impl ZentraUi {
     fn set_tab(&mut self, tab: LayoutTab, cx: &mut Context<Self>) {
         self.tab = tab;
         self.editor = None;
+        self.confirm_delete = false;
         cx.notify();
     }
 
@@ -350,6 +366,7 @@ impl ZentraUi {
     }
 
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        self.confirm_delete = false;
         let id = self.selected.clone();
         if !self.settings.layouts.iter().any(|layout| layout.id == id) { return }
         let mut next = self.settings.clone();
@@ -488,9 +505,18 @@ impl ZentraUi {
     }
 
     fn select(&mut self, id: String, cx: &mut Context<Self>) {
-        self.selected = id;
+        self.confirm_delete = false;
+        self.selected = id.clone();
         self.status = "".into();
-        cx.notify();
+        if self.settings.active_layout == id {
+            cx.notify();
+            return;
+        }
+        // Choosing a layout applies and saves it straight away.
+        let mut next = self.settings.clone();
+        next.active_layout = id;
+        let result = self.commit(next);
+        self.set_status(result, "Layout applied.", "Could not apply layout", cx);
     }
 
     fn drag_thumb(&mut self, pointer_y: f32, cx: &mut Context<Self>) {
@@ -548,20 +574,6 @@ impl ZentraUi {
         cx.notify();
         self.smooth_running
     }
-
-    fn save(&mut self, cx: &mut Context<Self>) {
-        let mut next = self.settings.clone();
-        next.active_layout = self.selected.clone();
-        self.status = match next.save() {
-            Ok(()) => {
-                crate::input::windows::update_settings(next.clone());
-                self.settings = next;
-                "Settings saved.".into()
-            }
-            Err(error) => format!("Could not save settings: {error}").into(),
-        };
-        cx.notify();
-    }
 }
 
 impl Render for ZentraUi {
@@ -572,13 +584,18 @@ impl Render for ZentraUi {
             .filter(|layout| (tab == LayoutTab::Custom) == custom_ids.contains(&layout.id))
             .map(|layout| {
             let id = layout.id.clone();
-            let active = layout.id == self.selected;
-            let (base, hover) = if active { (0x2F6FA8, 0x3B82C4) } else { (0x203A54, 0x2C4D6B) };
+            let selected_row = layout.id == self.selected;
+            let active = layout.id == self.settings.active_layout;
+            let (base, hover) = if selected_row { (0x2F6FA8, 0x3B82C4) } else { (0x172638, 0x203A54) };
             div().id(format!("layout-{}", layout.id))
-                .rounded_md().px_3().py_2().text_sm().cursor_pointer()
+                .rounded_md().p_2().flex().items_center().gap_3().cursor_pointer()
                 .bg(rgb(base))
                 .hover(|style| style.bg(rgb(hover)))
-                .child(layout.name.clone())
+                .child(thumbnail(&layout.zones, 96.0, 54.0))
+                .child(div().flex_1().flex().flex_col().gap_1()
+                    .child(div().text_sm().child(layout.name.clone()))
+                    .child(div().text_xs().text_color(rgb(0x91A3B8)).child(format!("{} zones", layout.zones.len()))))
+                .children(active.then(|| div().rounded_sm().px_2().py_1().text_xs().bg(rgb(0x2E8B57)).child("Active")))
                 .on_click(cx.listener(move |this, _, _, cx| this.select(id.clone(), cx)))
         }).collect::<Vec<_>>();
 
@@ -661,8 +678,8 @@ impl Render for ZentraUi {
                 .on_click(cx.listener(|this, _, _, cx| this.duplicate_selected(cx)))))
             .children(custom_selected.then(|| button("layout-rename", "Rename", false)
                 .on_click(cx.listener(|this, _, window, cx| this.start_rename(window, cx)))))
-            .children(custom_selected.then(|| button("layout-delete", "Delete", false)
-                .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx)))))
+            .children((custom_selected && !self.confirm_delete).then(|| button("layout-delete", "Delete", false)
+                .on_click(cx.listener(|this, _, _, cx| { this.confirm_delete = true; cx.notify(); }))))
             .child(button("layouts-restore", "Restore default", false)
                 .on_click(cx.listener(|this, _, _, cx| this.restore_defaults(cx))))
             .children((tab == LayoutTab::Custom).then(|| button("layouts-import", "Import", false)
@@ -685,10 +702,9 @@ impl Render for ZentraUi {
                         .on_click(cx.listener(|this, _, _, cx| { this.rename = None; cx.notify(); }))))
         });
 
-        let dirty = self.selected != self.settings.active_layout;
         let active_name = self.layouts.iter().find(|layout| layout.id == self.settings.active_layout)
             .map(|layout| layout.name.clone()).unwrap_or_default();
-        let feedback: SharedString = if dirty { "Unsaved layout change".into() } else { self.status.clone() };
+        let feedback: SharedString = self.status.clone();
 
         let (track, thumb, max) = scroll_metrics(&self.scroll);
         let thumb_top = if max > 0.0 {
@@ -739,18 +755,23 @@ impl Render for ZentraUi {
                     .on_click(cx.listener(|this, _, _, cx| this.set_tab(LayoutTab::Custom, cx)))))
             .children((!editing).then(|| div().flex().flex_wrap().gap_2().children(buttons)))
             .children(actions)
+            .children(self.confirm_delete.then(|| div().rounded_md().bg(rgb(0x3A1F26)).p_4().flex().flex_col().gap_2()
+                .child(div().text_sm().child(format!("Delete layout '{}'?", self.selected)))
+                .child(div().flex().gap_2()
+                    .child(button("delete-confirm", "Confirm delete", true)
+                        .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))))
+                    .child(button("delete-cancel", "Cancel", false)
+                        .on_click(cx.listener(|this, _, _, cx| { this.confirm_delete = false; cx.notify(); }))))))
+            .children((!self.notices.is_empty()).then(|| div().rounded_md().bg(rgb(0x3A2E1F)).p_4().flex().flex_col().gap_2()
+                .children(self.notices.iter().map(|notice| div().text_sm().child(notice.clone())))
+                .child(button("notices-dismiss", "Dismiss", false)
+                    .on_click(cx.listener(|this, _, _, cx| { this.notices.clear(); cx.notify(); })))))
             .children(rename_panel)
             .children(editor_panel)
             .children((tab == LayoutTab::Custom && custom_ids.is_empty() && !editing)
                 .then(|| div().text_sm().text_color(rgb(0x91A3B8)).child("No custom layouts yet.")))
             .children(preview)
             .child(div().flex().items_center().gap_3()
-                .child(div().id("save-settings")
-                    .rounded_md().px_4().py_2().text_sm().cursor_pointer()
-                    .bg(if dirty { rgb(0x2F6FA8) } else { rgb(0x203A54) })
-                    .hover(|style| style.bg(rgb(0x3B82C4)))
-                    .child("Save settings")
-                    .on_click(cx.listener(|this, _, _, cx| this.save(cx))))
                 .child(div().text_sm().text_color(rgb(0x91A3B8)).child(feedback)))
             .child(div().rounded_md().bg(rgb(0x172638)).p_4().flex().flex_col().gap_2()
                 .child(div().text_xs().text_color(rgb(0x91A3B8)).child("Settings file"))
@@ -772,7 +793,7 @@ fn gesture_label(settings: &Settings) -> String {
     format!("{modifier} + {button}")
 }
 
-pub fn run(settings: Settings, config_path: String) {
+pub fn run(settings: Settings, config_path: String, notices: Vec<String>) {
     let gesture: SharedString = gesture_label(&settings).into();
     let layouts = settings.available_layouts();
     let selected = settings.active_layout.clone();
@@ -787,6 +808,7 @@ pub fn run(settings: Settings, config_path: String) {
             config_path: config_path.clone(), selected: selected.clone(), tab: LayoutTab::Default, status: "".into(),
             scroll: ScrollHandle::new(), thumb_drag: None, smooth_target: None, smooth_running: false, smooth_last_step: None,
             editor: None, preview_rect: Rc::new(Cell::new([0.0; 4])), focus_handle: cx.focus_handle(), rename: None,
+            confirm_delete: false, notices: notices.clone(),
         })).detach_and_log_err(cx);
         cx.activate(true);
     });

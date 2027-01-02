@@ -10,10 +10,10 @@ fn main() {
 fn run() -> ZentraResult<()> {
     #[cfg(windows)]
     {
-        let settings = Settings::load()?;
+        let (settings, notices) = Settings::load()?;
         let config_path = Settings::path()?.display().to_string();
         zentra::input::windows::start(settings.clone());
-        zentra::ui::windows_ui::run(settings, config_path);
+        zentra::ui::windows_ui::run(settings, config_path, notices);
         Ok(())
     }
 

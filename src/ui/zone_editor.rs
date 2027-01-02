@@ -17,6 +17,7 @@ const SNAP_TOLERANCE: f32 = 0.015;
 const DIVIDER_GRAB_TOLERANCE: f32 = 0.02;
 const RESIZE_STEP: f32 = 0.05;
 const EDGE_EPSILON: f32 = 1e-4;
+const MAX_NAME_CHARS: usize = 40;
 
 /// Snaps a divider position to the nearest guide when it is close enough.
 pub fn snap(value: f32) -> f32 {
@@ -58,6 +59,7 @@ pub fn open(cx: &mut App, settings: Settings, existing: Option<String>, on_save:
         let view = cx.new(|cx| VisualEditor {
             id,
             name,
+            name_editing: false,
             settings,
             screen,
             zones,
@@ -108,6 +110,8 @@ enum Action {
 pub struct VisualEditor {
     id: String,
     name: String,
+    /// True while keyboard input goes to the layout name instead of the shortcuts.
+    name_editing: bool,
     settings: Settings,
     /// Monitor size in logical pixels.
     screen: (f32, f32),
@@ -312,7 +316,34 @@ impl VisualEditor {
         editor::move_divider(&self.zones, axis, position, position + delta)
     }
 
+    /// Types into the layout name while the name field is focused; Enter or Escape leaves the field.
+    fn name_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        match keystroke.key.as_str() {
+            "enter" | "escape" => self.name_editing = false,
+            "backspace" => {
+                self.name.pop();
+            }
+            _ if keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform => {}
+            _ => {
+                if let Some(text) = keystroke.key_char.as_ref() {
+                    if !text.chars().any(char::is_control) && self.name.chars().count() + text.chars().count() <= MAX_NAME_CHARS {
+                        self.name.push_str(text);
+                    }
+                }
+            }
+        }
+        self.error = None;
+        cx.notify();
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.name.trim().to_string();
+        if name.is_empty() {
+            self.error = Some("The layout needs a name.".into());
+            cx.notify();
+            return;
+        }
         if let Err(error) = editor::validate_tiling(&self.zones) {
             self.error = Some(error);
             cx.notify();
@@ -320,7 +351,7 @@ impl VisualEditor {
         }
         let layout = Layout {
             id: self.id.clone(),
-            name: self.name.clone(),
+            name,
             monitor: "primary".into(),
             zones: self.zones.clone(),
         };
@@ -370,7 +401,7 @@ impl Render for VisualEditor {
         }
 
         let header = div().absolute().top(px(16.0)).left(px(48.0)).flex().flex_col().gap_1()
-            .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child(format!("Visual editor · {}", self.name)))
+            .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child("Visual editor"))
             .child(div().text_xs().text_color(rgb(0xC5D3E3))
             .child("Click a zone to select it · Drag a divider to move it · Ctrl+Z / Ctrl+Y undo and redo · Delete removes the zone · Esc closes"));
 
@@ -397,6 +428,13 @@ impl Render for VisualEditor {
                     .on_click(cx.listener(|this, _, _, cx| this.redo(cx))))
                 .child(button("vz-reset", "Reset", false)
                     .on_click(cx.listener(|this, _, _, cx| this.reset(cx))))
+                .child(div().id("vz-name")
+                    .rounded_lg().px_4().py_2().text_sm().cursor_pointer().border_1()
+                    .border_color(rgb(if self.name_editing { 0x6BB6F0 } else { 0x3B526D }))
+                    .bg(rgb(0x1B2B40)).text_color(rgb(0xFFFFFF))
+                    .hover(|style| style.bg(rgb(0x2A4060)))
+                    .child(format!("Name: {}{}", self.name, if self.name_editing { "|" } else { "" }))
+                    .on_click(cx.listener(|this, _, _, cx| { this.name_editing = true; cx.notify(); })))
                 .child(button("vz-save", "Save layout", true)
                     .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))))
                 .child(button("vz-cancel", "Cancel", false)
@@ -407,6 +445,10 @@ impl Render for VisualEditor {
             .bg(rgba(0x05080FE0))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let modifiers = event.keystroke.modifiers;
+                if this.name_editing {
+                    this.name_key(event, cx);
+                    return;
+                }
                 match event.keystroke.key.as_str() {
                     "escape" => window.remove_window(),
                     "delete" | "backspace" => this.act(Action::Remove, cx),

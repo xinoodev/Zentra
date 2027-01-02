@@ -81,25 +81,23 @@ impl Settings {
 
     /// Loads the settings file. A damaged file is copied to `config.toml.bak` and replaced by defaults
     /// so the app can still start; valid layouts inside a partly damaged file are kept.
-    pub fn load() -> ZentraResult<Self> {
+    /// Returns the settings plus a message for every recovery so the UI can show them.
+    pub fn load() -> ZentraResult<(Self, Vec<String>)> {
         let path = Self::path()?;
         if !path.exists() {
             let settings = Self::default();
             settings.save()?;
-            return Ok(settings);
+            return Ok((settings, Vec::new()));
         }
         let content = fs::read_to_string(&path)
             .map_err(|error| ZentraError::Config(format!("could not read {}: {error}", path.display())))?;
         match Self::parse_recovering(&content) {
-            Ok((settings, warnings)) => {
-                for warning in warnings { eprintln!("Zentra: {warning}"); }
-                Ok(settings)
-            }
+            Ok((settings, warnings)) => Ok((settings, warnings)),
             Err(error) => {
                 // Keep a copy of the unreadable file so the user's layouts are not lost.
                 let _ = fs::copy(&path, path.with_extension("toml.bak"));
-                eprintln!("Zentra: {error}; the previous file was saved as config.toml.bak and defaults were loaded");
-                Ok(Self::default())
+                let notice = format!("{error}; the previous file was saved as config.toml.bak and defaults were loaded");
+                Ok((Self::default(), vec![notice]))
             }
         }
     }
