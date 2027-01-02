@@ -18,6 +18,15 @@ const DIVIDER_GRAB_TOLERANCE: f32 = 0.02;
 const RESIZE_STEP: f32 = 0.05;
 const EDGE_EPSILON: f32 = 1e-4;
 const MAX_NAME_CHARS: usize = 40;
+/// Step and upper bound for the gap and margin controls; `validate_fields` caps both at 200.
+const SPACING_STEP: i32 = 2;
+const MAX_SPACING: i32 = 200;
+
+#[derive(Clone, Copy)]
+enum SpacingKind {
+    Gap,
+    Margin,
+}
 
 /// Snaps a divider position to the nearest guide when it is close enough.
 pub fn snap(value: f32) -> f32 {
@@ -43,6 +52,7 @@ pub fn open(cx: &mut App, settings: Settings, existing: Option<String>, on_save:
         .unwrap_or_else(|| Bounds::centered(None, size(px(1280.0), px(720.0)), cx));
     let screen = (f32::from(bounds.size.width), f32::from(bounds.size.height));
     let gap = settings.zone_gap;
+    let margin = settings.zone_margin;
     let initial = zones.clone();
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -74,6 +84,7 @@ pub fn open(cx: &mut App, settings: Settings, existing: Option<String>, on_save:
             monitor: monitor.bounds,
             work: monitor.work_area,
             gap,
+            margin,
             focus_handle: cx.focus_handle(),
             on_save,
         });
@@ -136,7 +147,10 @@ pub struct VisualEditor {
     monitor: Rect,
     /// Physical pixel work area (monitor minus taskbar) that zones are normalized against.
     work: Rect,
+    /// Pixels between neighbouring windows; saved with the layout.
     gap: u32,
+    /// Pixels between the outer windows and the work-area border; saved with the layout.
+    margin: u32,
     focus_handle: FocusHandle,
     on_save: SaveHandler,
 }
@@ -177,7 +191,7 @@ impl VisualEditor {
 
     /// Fractions of the monitor for the window-visible frame of `zone`, plus its size in physical px.
     fn zone_box(&self, zone: NormalizedRect) -> ([f32; 4], i32, i32) {
-        match zone_target(zone, self.work, self.gap) {
+        match zone_target(zone, self.work, self.gap, self.margin) {
             Some(target) => (fraction(self.monitor, target), target.width(), target.height()),
             None => {
                 let [wx, wy, ww, wh] = self.work_fraction();
@@ -369,6 +383,16 @@ impl VisualEditor {
         self._blink = None;
     }
 
+    /// Adjusts gap or margin by `delta` pixels, clamped to the range the config accepts.
+    fn set_spacing(&mut self, kind: SpacingKind, delta: i32, cx: &mut Context<Self>) {
+        let target = match kind {
+            SpacingKind::Gap => &mut self.gap,
+            SpacingKind::Margin => &mut self.margin,
+        };
+        *target = (*target as i32 + delta).clamp(0, MAX_SPACING) as u32;
+        cx.notify();
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.name.trim().to_string();
         if name.is_empty() {
@@ -393,6 +417,8 @@ impl VisualEditor {
             None => next.layouts.push(layout),
         }
         next.active_layout = self.id.clone();
+        next.zone_gap = self.gap;
+        next.zone_margin = self.margin;
         (self.on_save)(next, cx);
         window.remove_window();
     }
@@ -452,7 +478,17 @@ impl Render for VisualEditor {
 
         let toolbar = div().absolute().left_0().right_0().bottom(relative(1.0 - wy - wh)).mb(px(20.0)).flex().flex_col().items_center().gap_2()
             .children(self.error.clone().map(|error| div().text_sm().text_color(rgb(0xF2A65A)).child(error)))
-            .child(div().flex().flex_wrap().justify_center().gap_2()
+            .child(div().flex().flex_wrap().justify_center().items_center().gap_2()
+                .child(div().text_sm().text_color(rgb(0xC5D3E3)).child(format!("Gap {} px", self.gap)))
+                .child(button("vz-gap-less", "Gap −", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_spacing(SpacingKind::Gap, -SPACING_STEP, cx))))
+                .child(button("vz-gap-more", "Gap +", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_spacing(SpacingKind::Gap, SPACING_STEP, cx))))
+                .child(div().text_sm().text_color(rgb(0xC5D3E3)).child(format!("Margin {} px", self.margin)))
+                .child(button("vz-margin-less", "Margin −", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_spacing(SpacingKind::Margin, -SPACING_STEP, cx))))
+                .child(button("vz-margin-more", "Margin +", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_spacing(SpacingKind::Margin, SPACING_STEP, cx))))
                 .child(button("vz-split-lr", "Split left/right", false)
                     .on_click(cx.listener(|this, _, _, cx| this.act(Action::Split(SplitAxis::LeftRight), cx))))
                 .child(button("vz-split-tb", "Split top/bottom", false)

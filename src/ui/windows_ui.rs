@@ -335,6 +335,15 @@ impl ZentraUi {
         Ok(())
     }
 
+    /// Changes the global gap or margin by `delta` pixels and applies it immediately.
+    fn adjust_spacing(&mut self, margin: bool, delta: i32, cx: &mut Context<Self>) {
+        let mut next = self.settings.clone();
+        let target = if margin { &mut next.zone_margin } else { &mut next.zone_gap };
+        *target = (*target as i32 + delta).clamp(0, 200) as u32;
+        let result = self.commit(next);
+        self.set_status(result, "Spacing updated", "Could not save spacing", cx);
+    }
+
     fn set_status(&mut self, result: Result<(), String>, success: &str, failure: &str, cx: &mut Context<Self>) {
         self.status = match result {
             Ok(()) => success.into(),
@@ -687,6 +696,20 @@ impl Render for ZentraUi {
             .children(custom_selected.then(|| button("layouts-export", "Export", false)
                 .on_click(cx.listener(|this, _, _, cx| this.export_layout_dialog(cx))))));
 
+        let spacing = (!editing).then(|| div().flex().flex_wrap().items_center().gap_2()
+            .child(div().text_sm().text_color(rgb(0xC5D3E3))
+                .child(format!("Gap {} px", self.settings.zone_gap)))
+            .child(button("spacing-gap-less", "Gap −", false)
+                .on_click(cx.listener(|this, _, _, cx| this.adjust_spacing(false, -2, cx))))
+            .child(button("spacing-gap-more", "Gap +", false)
+                .on_click(cx.listener(|this, _, _, cx| this.adjust_spacing(false, 2, cx))))
+            .child(div().text_sm().text_color(rgb(0xC5D3E3))
+                .child(format!("Margin {} px", self.settings.zone_margin)))
+            .child(button("spacing-margin-less", "Margin −", false)
+                .on_click(cx.listener(|this, _, _, cx| this.adjust_spacing(true, -2, cx))))
+            .child(button("spacing-margin-more", "Margin +", false)
+                .on_click(cx.listener(|this, _, _, cx| this.adjust_spacing(true, 2, cx)))));
+
         let rename_panel = self.rename.as_ref().filter(|_| !editing).map(|rename| {
             let caret = if rename.caret_on { "|" } else { "" };
             div().id("rename-input").track_focus(&self.focus_handle)
@@ -755,6 +778,7 @@ impl Render for ZentraUi {
                     .on_click(cx.listener(|this, _, _, cx| this.set_tab(LayoutTab::Custom, cx)))))
             .children((!editing).then(|| div().flex().flex_wrap().gap_2().children(buttons)))
             .children(actions)
+            .children(spacing)
             .children(self.confirm_delete.then(|| div().rounded_md().bg(rgb(0x3A1F26)).p_4().flex().flex_col().gap_2()
                 .child(div().text_sm().child(format!("Delete layout '{}'?", self.selected)))
                 .child(div().flex().gap_2()

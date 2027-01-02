@@ -42,9 +42,12 @@ pub struct Settings {
     pub show_zone_overlay: bool,
     #[serde(default = "default_opacity")]
     pub overlay_opacity: u8,
-    /// Space in pixels between snapped windows and the work-area edges.
+    /// Space in pixels between neighbouring snapped windows.
     #[serde(default)]
     pub zone_gap: u32,
+    /// Space in pixels between the outermost windows and the work-area edges.
+    #[serde(default)]
+    pub zone_margin: u32,
     #[serde(default = "default_active_layout")]
     pub active_layout: String,
     #[serde(default)]
@@ -68,6 +71,7 @@ impl Default for Settings {
             show_zone_overlay: true,
             overlay_opacity: default_opacity(),
             zone_gap: 0,
+            zone_margin: 0,
             active_layout: "columns-2".into(),
             gesture: GestureSettings::default(),
             layouts: Vec::new(),
@@ -187,6 +191,9 @@ impl Settings {
         }
         if self.zone_gap > 200 {
             return Err(ZentraError::Config("zone_gap must be between 0 and 200".into()));
+        }
+        if self.zone_margin > 200 {
+            return Err(ZentraError::Config("zone_margin must be between 0 and 200".into()));
         }
         Ok(())
     }

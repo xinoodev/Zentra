@@ -243,7 +243,7 @@ fn update_drag_pointer(x: i32, y: i32, settings: &Settings) {
     drag.session.update_pointer(&zones, x, y);
     let selected = drag.session.selected_zone.map(|hit| hit.index);
     if settings.show_zone_overlay {
-        let pixels = zones.iter().filter_map(|zone| zone_target(*zone, drag.monitor.work_area, settings.zone_gap)).collect::<Vec<_>>();
+        let pixels = zones.iter().filter_map(|zone| zone_target(*zone, drag.monitor.work_area, settings.zone_gap, settings.zone_margin)).collect::<Vec<_>>();
         if just_started {
             overlay::show(drag.monitor.work_area, &pixels, selected, settings.overlay_opacity, drag.hwnd);
         } else if previous != selected || !inside_current {
@@ -299,10 +299,11 @@ fn finish_drag(x: i32, y: i32, settings: &Settings) {
     let Some(zone) = zones.get(hit.index).copied() else { return; };
     let (hwnd, monitor) = (drag.hwnd, drag.monitor);
     let gap = settings.zone_gap;
+    let margin = settings.zone_margin;
     // Queued after the last move, so the snap always lands on the final position.
     let _ = drag.jobs.send(Box::new(move || {
         if window::is_active(hwnd) {
-            let _ = snap_window_to_zone(hwnd, zone, monitor, gap);
+            let _ = snap_window_to_zone(hwnd, zone, monitor, gap, margin);
         }
     }));
 }
