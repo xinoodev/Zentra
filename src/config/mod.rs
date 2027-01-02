@@ -41,8 +41,53 @@ pub enum MouseButton {
     Middle,
 }
 
-/// Modifier keys that must be held for the gesture. Any combination works, but at least one is required.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Virtual-key codes used by the gesture. Left/right variants are normalized to these.
+pub const VK_SHIFT: u16 = 0x10;
+pub const VK_CONTROL: u16 = 0x11;
+pub const VK_MENU: u16 = 0x12;
+pub const VK_LWIN: u16 = 0x5B;
+
+/// Maps left/right modifier codes to the generic code, so either side of a key matches.
+pub fn normalize_key(vk: u16) -> u16 {
+    match vk {
+        0xA0 | 0xA1 => VK_SHIFT,
+        0xA2 | 0xA3 => VK_CONTROL,
+        0xA4 | 0xA5 => VK_MENU,
+        0x5C => VK_LWIN,
+        other => other,
+    }
+}
+
+/// Readable name for a virtual-key code, used in the settings window.
+pub fn key_label(vk: u16) -> String {
+    match vk {
+        VK_SHIFT => "Shift".into(),
+        VK_CONTROL => "Ctrl".into(),
+        VK_MENU => "Alt".into(),
+        VK_LWIN => "Win".into(),
+        0x30..=0x39 | 0x41..=0x5A => char::from(vk as u8).to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x08 => "Backspace".into(),
+        0x09 => "Tab".into(),
+        0x0D => "Enter".into(),
+        0x14 => "CapsLock".into(),
+        0x20 => "Space".into(),
+        0x21 => "PageUp".into(),
+        0x22 => "PageDown".into(),
+        0x23 => "End".into(),
+        0x24 => "Home".into(),
+        0x25 => "Left".into(),
+        0x26 => "Up".into(),
+        0x27 => "Right".into(),
+        0x28 => "Down".into(),
+        0x2D => "Insert".into(),
+        0x2E => "Delete".into(),
+        other => format!("Key {other:#04X}"),
+    }
+}
+
+/// Modifier keys stored by schema 3 as flags. Read only to migrate them into the ordered key list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModifierKeys {
     #[serde(default)]
     pub ctrl: bool,
@@ -54,47 +99,65 @@ pub struct ModifierKeys {
     pub win: bool,
 }
 
-impl Default for ModifierKeys {
-    fn default() -> Self {
-        Self { ctrl: false, alt: false, shift: true, win: false }
-    }
-}
-
 impl ModifierKeys {
-    /// True when no key is selected, which is never a valid gesture.
-    pub fn is_empty(&self) -> bool {
-        !(self.ctrl || self.alt || self.shift || self.win)
-    }
-
-    /// True when every selected key is held. Other keys may be held too.
-    pub fn held(&self, ctrl: bool, alt: bool, shift: bool, win: bool) -> bool {
-        !self.is_empty()
-            && (!self.ctrl || ctrl)
-            && (!self.alt || alt)
-            && (!self.shift || shift)
-            && (!self.win || win)
-    }
-
-    /// Human-readable list such as "Ctrl + Shift".
-    pub fn label(&self) -> String {
-        [(self.ctrl, "Ctrl"), (self.alt, "Alt"), (self.shift, "Shift"), (self.win, "Win")]
+    /// Virtual keys in a fixed order: Ctrl, Alt, Shift, Win.
+    pub fn virtual_keys(self) -> Vec<u16> {
+        [(self.ctrl, VK_CONTROL), (self.alt, VK_MENU), (self.shift, VK_SHIFT), (self.win, VK_LWIN)]
             .into_iter()
             .filter(|(selected, _)| *selected)
-            .map(|(_, name)| name)
-            .collect::<Vec<_>>()
-            .join(" + ")
+            .map(|(_, key)| key)
+            .collect()
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GestureSettings {
-    #[serde(default)]
-    pub keys: ModifierKeys,
+    /// Keys in the order they must be pressed, followed by the mouse button.
+    #[serde(default = "default_gesture_keys")]
+    pub combo: Vec<u16>,
     #[serde(default)]
     pub mouse_button: MouseButton,
-    /// Schema 2 stored one modifier name here. Read only to migrate it into `keys`, never written back.
+    /// Schema 3 stored modifier flags here. Read only to migrate them into `combo`, never written back.
+    #[serde(default, skip_serializing)]
+    pub keys: Option<ModifierKeys>,
+    /// Schema 2 stored one modifier name here. Read only to migrate it, never written back.
     #[serde(default, skip_serializing)]
     pub modifier: Option<Modifier>,
+}
+
+impl Default for GestureSettings {
+    fn default() -> Self {
+        Self { combo: default_gesture_keys(), mouse_button: MouseButton::default(), keys: None, modifier: None }
+    }
+}
+
+fn default_gesture_keys() -> Vec<u16> { vec![VK_SHIFT] }
+
+impl GestureSettings {
+    /// True when the pressed keys, in press order, contain exactly this combo in this order.
+    /// Keys that are not part of the combo may be held too.
+    pub fn keys_match(&self, pressed: &[u16]) -> bool {
+        if self.combo.is_empty() {
+            return false;
+        }
+        let held: Vec<u16> = pressed.iter().copied().filter(|key| self.combo.contains(key)).collect();
+        held == self.combo
+    }
+
+    /// Human-readable gesture such as "Ctrl + Shift + Left click".
+    pub fn label(&self) -> String {
+        let button = match self.mouse_button {
+            MouseButton::Left => "Left click",
+            MouseButton::Right => "Right click",
+            MouseButton::Middle => "Middle click",
+        };
+        let keys: Vec<String> = self.combo.iter().map(|&key| key_label(key)).collect();
+        if keys.is_empty() {
+            button.to_string()
+        } else {
+            format!("{} + {button}", keys.join(" + "))
+        }
+    }
 }
 
 /// Space in pixels used when snapping windows into a layout.
@@ -138,7 +201,7 @@ fn default_opacity() -> u8 { 82 }
 fn default_active_layout() -> String { "columns-2".into() }
 
 /// Version of the settings file format. Bump it when the format changes and add a migration in `Settings::migrate`.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -237,10 +300,13 @@ impl Settings {
     fn migrate(settings: &mut Self) -> Result<(), String> {
         match settings.schema_version {
             0 => Err("settings schema_version 0 is not supported".into()),
-            1 | 2 => {
-                // Schema 2 stored the gesture modifier as one name; schema 3 stores a set of keys.
+            1..=3 => {
+                // Schema 2 stored one modifier name; schema 3 stored modifier flags. Schema 4 stores an ordered key list.
                 if let Some(modifier) = settings.gesture.modifier.take() {
-                    settings.gesture.keys = modifier.keys();
+                    settings.gesture.keys = Some(modifier.keys());
+                }
+                if let Some(keys) = settings.gesture.keys.take() {
+                    settings.gesture.combo = keys.virtual_keys();
                 }
                 Ok(())
             }
@@ -290,8 +356,8 @@ impl Settings {
         if self.overlay_opacity > 100 {
             return Err(ZentraError::Config("overlay_opacity must be between 0 and 100".into()));
         }
-        if self.gesture.keys.is_empty() {
-            return Err(ZentraError::Config("the gesture needs at least one modifier key".into()));
+        if self.gesture.combo.is_empty() {
+            return Err(ZentraError::Config("the gesture needs at least one key".into()));
         }
         for (id, spacing) in &self.layout_spacing {
             if spacing.gap > 200 || spacing.margin > 200 {
@@ -345,14 +411,25 @@ mod tests {
     #[test]
     fn schema_2_modifier_name_migrates_to_key_set() {
         let (settings, _) = Settings::parse_recovering("schema_version = 2\n[gesture]\nmodifier = \"ctrl_shift\"\n").unwrap();
-        assert_eq!(settings.gesture.keys, ModifierKeys { ctrl: true, alt: false, shift: true, win: false });
+        assert_eq!(settings.gesture.combo, vec![VK_CONTROL, VK_SHIFT]);
         assert!(!toml::to_string(&settings).unwrap().contains("modifier"));
+    }
+
+    #[test]
+    fn gesture_matches_ordered_combo_only() {
+        let gesture = GestureSettings { combo: vec![VK_CONTROL, VK_SHIFT], ..GestureSettings::default() };
+        assert!(gesture.keys_match(&[VK_CONTROL, VK_SHIFT]));
+        assert!(gesture.keys_match(&[VK_CONTROL, 0x41, VK_SHIFT]));
+        assert!(!gesture.keys_match(&[VK_SHIFT, VK_CONTROL]));
+        assert!(!gesture.keys_match(&[VK_CONTROL]));
+        let empty = GestureSettings { combo: vec![], ..GestureSettings::default() };
+        assert!(!empty.keys_match(&[VK_SHIFT]));
     }
 
     #[test]
     fn defaults_to_shift_left_click_and_two_columns() {
         let settings = Settings::default();
-        assert_eq!(settings.gesture.keys, ModifierKeys::default());
+        assert_eq!(settings.gesture.combo, vec![VK_SHIFT]);
         assert_eq!(settings.gesture.mouse_button, MouseButton::Left);
         assert_eq!(settings.active_zones().len(), 2);
     }
@@ -381,7 +458,7 @@ mod tests {
     fn settings_round_trip() {
         let settings = Settings::default();
         let decoded = Settings::from_toml(&settings.to_toml().unwrap()).unwrap();
-        assert_eq!(decoded.gesture.keys, ModifierKeys::default());
+        assert_eq!(decoded.gesture.combo, vec![VK_SHIFT]);
         assert_eq!(decoded.overlay_opacity, 82);
     }
 

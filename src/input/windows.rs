@@ -3,19 +3,19 @@ use std::{sync::{mpsc, Arc, Mutex, OnceLock, RwLock}, thread};
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
     UI::{
-        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_ESCAPE},
+        Input::KeyboardAndMouse::{VK_ESCAPE},
         WindowsAndMessaging::{
             CallNextHookEx, DispatchMessageW, GetMessageW,
             SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
             HHOOK, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WH_MOUSE_LL,
-            WM_KEYDOWN, WM_SYSKEYDOWN,
+            WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
             WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
             WM_MBUTTONDOWN, WM_MBUTTONUP,
         },
     },
 };
 
-use crate::{config::{ModifierKeys, MouseButton, Settings}, overlay, platform::windows::{monitors, snap_window_to_zone, window, zone_target}, zones::interaction::DragSession};
+use crate::{config::{normalize_key, MouseButton, Settings}, overlay, platform::windows::{monitors, snap_window_to_zone, window, zone_target}, zones::interaction::DragSession};
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -38,6 +38,36 @@ const DRAG_START_THRESHOLD: i32 = 3;
 
 static SETTINGS: RwLock<Option<Arc<Settings>>> = RwLock::new(None);
 static DRAG: OnceLock<Mutex<Option<ActiveDrag>>> = OnceLock::new();
+/// Keys currently held, in the order they were pressed (normalized, no duplicates).
+static PRESSED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+/// While recording a new gesture, the keys pressed so far; `None` when not recording.
+static RECORDING: Mutex<Option<Vec<u16>>> = Mutex::new(None);
+
+/// Starts capturing the next key combination; gestures are suspended meanwhile.
+pub fn start_recording() {
+    if let Ok(mut recording) = RECORDING.lock() {
+        *recording = Some(Vec::new());
+    }
+}
+
+/// Stops capturing and returns the recorded combination in press order.
+pub fn stop_recording() -> Vec<u16> {
+    RECORDING.lock().ok().and_then(|mut recording| recording.take()).unwrap_or_default()
+}
+
+/// Keys recorded so far in the current recording session.
+pub fn recorded_keys() -> Vec<u16> {
+    RECORDING.lock().ok().and_then(|recording| recording.clone()).unwrap_or_default()
+}
+
+pub fn is_recording() -> bool {
+    RECORDING.lock().map(|recording| recording.is_some()).unwrap_or(false)
+}
+
+/// Keys currently held down, in the order they were pressed.
+pub fn pressed_keys() -> Vec<u16> {
+    PRESSED.lock().map(|pressed| pressed.clone()).unwrap_or_default()
+}
 
 fn current_settings() -> Option<Arc<Settings>> {
     SETTINGS.read().ok()?.clone()
@@ -77,10 +107,33 @@ fn hook_thread() {
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+    if code >= 0 {
         let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        if info.vkCode == VK_ESCAPE.0 as u32 {
-            cancel_drag();
+        let key = normalize_key(info.vkCode as u16);
+        match wparam.0 as u32 {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                if let Ok(mut pressed) = PRESSED.lock() {
+                    if !pressed.contains(&key) {
+                        pressed.push(key);
+                    }
+                }
+                if let Ok(mut recording) = RECORDING.lock() {
+                    if let Some(keys) = recording.as_mut() {
+                        if !keys.contains(&key) {
+                            keys.push(key);
+                        }
+                    }
+                }
+                if info.vkCode == VK_ESCAPE.0 as u32 {
+                    cancel_drag();
+                }
+            }
+            WM_KEYUP | WM_SYSKEYUP => {
+                if let Ok(mut pressed) = PRESSED.lock() {
+                    pressed.retain(|&held| held != key);
+                }
+            }
+            _ => {}
         }
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
@@ -99,7 +152,12 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     let y = info.pt.y;
     let button = settings.gesture.mouse_button;
 
-    if is_button_down(event, button) && modifier_down(settings.gesture.keys) {
+    // While the settings window records a new gesture, mouse clicks must not start drags.
+    if is_recording() {
+        return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+    }
+
+    if is_button_down(event, button) && settings.gesture.keys_match(&pressed_keys()) {
         // A press while a previous drag is still tracked means its button-up was
         // lost, so end that stale drag before starting a new one.
         end_stale_drag();
@@ -126,18 +184,6 @@ fn is_button_down(event: u32, button: MouseButton) -> bool {
 }
 fn is_button_up(event: u32, button: MouseButton) -> bool {
     event == match button { MouseButton::Left => WM_LBUTTONUP, MouseButton::Right => WM_RBUTTONUP, MouseButton::Middle => WM_MBUTTONUP }
-}
-
-fn key_down(key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
-    unsafe { GetAsyncKeyState(key.0 as i32) < 0 }
-}
-
-fn modifier_down(keys: ModifierKeys) -> bool {
-    let shift = key_down(VK_SHIFT) || key_down(VK_LSHIFT) || key_down(VK_RSHIFT);
-    let ctrl = key_down(VK_CONTROL);
-    let alt = key_down(VK_MENU) || key_down(VK_LMENU) || key_down(VK_RMENU);
-    let win = key_down(VK_LWIN) || key_down(VK_RWIN);
-    keys.held(ctrl, alt, shift, win)
 }
 
 fn begin_drag(x: i32, y: i32) -> Option<()> {

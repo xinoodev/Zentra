@@ -1,5 +1,5 @@
 # Zentra user configuration schema
-schema_version = 3
+schema_version = 4
 start_with_windows = false
 show_zone_overlay = true
 overlay_opacity = 82
@@ -15,11 +15,8 @@ margin = 0
 # A [[layouts]] entry with the same id replaces the predefined one.
 
 [gesture]
-[gesture.keys]
-shift = true
-ctrl = false
-alt = false
-win = false
+# Keys in the order they must be pressed (Windows virtual-key codes: 16 = Shift, 17 = Ctrl, 18 = Alt, 91 = Win).
+combo = [16]
 mouse_button = "left"
 
 [[layouts]]
