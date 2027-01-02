@@ -42,6 +42,7 @@ pub fn open(cx: &mut App, settings: Settings, existing: Option<String>, on_save:
         .unwrap_or_else(|| Bounds::centered(None, size(px(1280.0), px(720.0)), cx));
     let screen = (f32::from(bounds.size.width), f32::from(bounds.size.height));
     let gap = settings.zone_gap;
+    let initial = zones.clone();
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
@@ -60,6 +61,9 @@ pub fn open(cx: &mut App, settings: Settings, existing: Option<String>, on_save:
             settings,
             screen,
             zones,
+            initial,
+            past: Vec::new(),
+            future: Vec::new(),
             selected: Some(0),
             drag: None,
             error: None,
@@ -108,7 +112,14 @@ pub struct VisualEditor {
     /// Monitor size in logical pixels.
     screen: (f32, f32),
     zones: Vec<NormalizedRect>,
+    /// Layout as it was when the editor opened, used by "Reset".
+    initial: Vec<NormalizedRect>,
+    /// Earlier states for undo, most recent last.
+    past: Vec<Vec<NormalizedRect>>,
+    /// States undone and available for redo, most recent last.
+    future: Vec<Vec<NormalizedRect>>,
     selected: Option<usize>,
+
     drag: Option<Drag>,
     error: Option<String>,
     /// Physical pixel bounds of the primary monitor, used to place zones exactly as the overlay does.
@@ -129,6 +140,24 @@ fn fraction(monitor: Rect, rect: Rect) -> [f32; 4] {
         rect.width() as f32 / monitor_w,
         rect.height() as f32 / monitor_h,
     ]
+}
+
+const HISTORY_LIMIT: usize = 100;
+
+/// Snaps every divider that is close to a guide onto it, keeping the result valid.
+fn auto_align(zones: Vec<NormalizedRect>) -> Vec<NormalizedRect> {
+    let mut aligned = zones.clone();
+    for divider in editor::dividers(&zones) {
+        let target = snap(divider.position);
+        if (target - divider.position).abs() < f32::EPSILON {
+            continue;
+        }
+        let candidate = editor::move_divider(&aligned, divider.axis, divider.position, target);
+        if editor::validate_tiling(&candidate).is_ok() {
+            aligned = candidate;
+        }
+    }
+    aligned
 }
 
 impl VisualEditor {
@@ -192,8 +221,58 @@ impl VisualEditor {
         cx.notify();
     }
 
+    fn push_history(&mut self, before: Vec<NormalizedRect>) {
+        self.past.push(before);
+        if self.past.len() > HISTORY_LIMIT {
+            self.past.remove(0);
+        }
+        self.future.clear();
+    }
+
+    /// Replaces the zones with `zones` and records the previous state for undo.
+    fn commit(&mut self, zones: Vec<NormalizedRect>) {
+        let before = std::mem::replace(&mut self.zones, zones);
+        self.push_history(before);
+    }
+
+    fn clamp_selection(&mut self) {
+        self.selected = self.selected.filter(|index| *index < self.zones.len());
+    }
+
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        if let Some(previous) = self.past.pop() {
+            self.future.push(std::mem::replace(&mut self.zones, previous));
+            self.error = None;
+            self.clamp_selection();
+        }
+        cx.notify();
+    }
+
+    fn redo(&mut self, cx: &mut Context<Self>) {
+        if let Some(next) = self.future.pop() {
+            self.past.push(std::mem::replace(&mut self.zones, next));
+            self.error = None;
+            self.clamp_selection();
+        }
+        cx.notify();
+    }
+
+    fn reset(&mut self, cx: &mut Context<Self>) {
+        if self.zones != self.initial {
+            let initial = self.initial.clone();
+            self.commit(initial);
+            self.error = None;
+            self.clamp_selection();
+        }
+        cx.notify();
+    }
+
     fn pointer_up(&mut self, cx: &mut Context<Self>) {
-        self.drag = None;
+        if let Some(drag) = self.drag.take() {
+            if drag.base != self.zones {
+                self.push_history(drag.base);
+            }
+        }
         cx.notify();
     }
 
@@ -210,7 +289,7 @@ impl VisualEditor {
         };
         match result.and_then(|zones| editor::validate_tiling(&zones).map(|_| zones)) {
             Ok(zones) => {
-                self.zones = zones;
+                self.commit(auto_align(zones));
                 self.error = None;
                 if matches!(action, Action::Remove) {
                     self.selected = self.zones.len().checked_sub(1).map(|last| index.min(last));
@@ -293,7 +372,7 @@ impl Render for VisualEditor {
         let header = div().absolute().top(px(16.0)).left(px(48.0)).flex().flex_col().gap_1()
             .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child(format!("Visual editor · {}", self.name)))
             .child(div().text_xs().text_color(rgb(0xC5D3E3))
-                .child("Click a zone to select it · Drag a divider to move it · Delete removes the zone · Esc closes"));
+            .child("Click a zone to select it · Drag a divider to move it · Ctrl+Z / Ctrl+Y undo and redo · Delete removes the zone · Esc closes"));
 
         let toolbar = div().absolute().left_0().right_0().bottom(relative(1.0 - wy - wh)).mb(px(20.0)).flex().flex_col().items_center().gap_2()
             .children(self.error.clone().map(|error| div().text_sm().text_color(rgb(0xF2A65A)).child(error)))
@@ -312,6 +391,12 @@ impl Render for VisualEditor {
                     .on_click(cx.listener(|this, _, _, cx| this.act(Action::Nudge { horizontal: false, delta: RESIZE_STEP }, cx))))
                 .child(button("vz-shorter", "Shorter", false)
                     .on_click(cx.listener(|this, _, _, cx| this.act(Action::Nudge { horizontal: false, delta: -RESIZE_STEP }, cx))))
+                .child(button("vz-undo", "Undo", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.undo(cx))))
+                .child(button("vz-redo", "Redo", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.redo(cx))))
+                .child(button("vz-reset", "Reset", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.reset(cx))))
                 .child(button("vz-save", "Save layout", true)
                     .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))))
                 .child(button("vz-cancel", "Cancel", false)
@@ -320,10 +405,16 @@ impl Render for VisualEditor {
         div().size_full().relative()
             .track_focus(&self.focus_handle)
             .bg(rgba(0x05080FE0))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| match event.keystroke.key.as_str() {
-                "escape" => window.remove_window(),
-                "delete" | "backspace" => this.act(Action::Remove, cx),
-                _ => {}
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                match event.keystroke.key.as_str() {
+                    "escape" => window.remove_window(),
+                    "delete" | "backspace" => this.act(Action::Remove, cx),
+                    "z" if modifiers.control && modifiers.shift => this.redo(cx),
+                    "z" if modifiers.control => this.undo(cx),
+                    "y" if modifiers.control => this.redo(cx),
+                    _ => {}
+                }
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.pointer_move(event.position, cx)))
             .on_mouse_up(GpuiMouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.pointer_up(cx)))
@@ -338,7 +429,8 @@ impl Render for VisualEditor {
 
 #[cfg(test)]
 mod tests {
-    use super::snap;
+    use super::{auto_align, snap};
+    use crate::geometry::NormalizedRect;
 
     #[test]
     fn snaps_only_near_guides() {
@@ -346,5 +438,16 @@ mod tests {
         assert_eq!(snap(0.74), 0.75);
         assert_eq!(snap(0.7), 0.7);
         assert_eq!(snap(0.4), 0.4);
+    }
+
+    #[test]
+    fn auto_align_moves_near_divider_onto_guide() {
+        let zones = vec![
+            NormalizedRect { x: 0.0, y: 0.0, width: 0.51, height: 1.0 },
+            NormalizedRect { x: 0.51, y: 0.0, width: 0.49, height: 1.0 },
+        ];
+        let aligned = auto_align(zones);
+        assert!((aligned[0].width - 0.5).abs() < 1e-6);
+        assert!((aligned[1].x - 0.5).abs() < 1e-6);
     }
 }
