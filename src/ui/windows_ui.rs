@@ -49,6 +49,9 @@ struct ZentraUi {
     preview_rect: Rc<Cell<[f32; 4]>>,
     /// Receives keyboard input while a layout is being renamed.
     focus_handle: FocusHandle,
+    /// Receives arrow and digit keys while a gap or margin value is focused.
+    spacing_focus_handle: FocusHandle,
+    spacing_focus: Option<zone_editor::SpacingKind>,
     rename: Option<Rename>,
 }
 
@@ -359,32 +362,52 @@ impl ZentraUi {
         Ok(())
     }
 
-    /// Gap and margin steppers shared by the Default tab and the custom layout editor.
-    fn spacing_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
-        div().flex().flex_wrap().items_center().gap_2()
-            .child(div().text_sm().text_color(rgb(0xC5D3E3))
-                .child(format!("Gap {} px", self.settings.zone_gap)))
-            .child(button("spacing-gap-less", "Gap −", false)
-                .on_click(cx.listener(|this, _, _, cx| this.adjust_spacing(false, -1, cx))))
-            .child(button("spacing-gap-more", "Gap +", false)
-                .on_click(cx.listener(|this, _, _, cx| this.adjust_spacing(false, 1, cx))))
-            .child(div().text_sm().text_color(rgb(0xC5D3E3))
-                .child(format!("Margin {} px", self.settings.zone_margin)))
-            .child(button("spacing-margin-less", "Margin −", false)
-                .on_click(cx.listener(|this, _, _, cx| this.adjust_spacing(true, -1, cx))))
-            .child(button("spacing-margin-more", "Margin +", false)
-                .on_click(cx.listener(|this, _, _, cx| this.adjust_spacing(true, 1, cx))))
+    /// Gap and margin values that can be clicked, then edited with arrows or digits.
+    fn spacing_controls(&self, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
+        div().id("spacing-controls").flex().flex_wrap().items_center().gap_2()
+            .track_focus(&self.spacing_focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.spacing_key(event, cx)))
+            .child(self.spacing_value("spacing-gap", "Gap", self.settings.zone_gap, zone_editor::SpacingKind::Gap, cx))
+            .child(self.spacing_value("spacing-margin", "Margin", self.settings.zone_margin, zone_editor::SpacingKind::Margin, cx))
     }
 
-    /// Changes the global gap or margin by `delta` pixels and applies it immediately.
-    fn adjust_spacing(&mut self, margin: bool, delta: i32, cx: &mut Context<Self>) {
+    fn spacing_value(&self, id: &'static str, label: &'static str, value: u32, kind: zone_editor::SpacingKind, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
+        let focused = self.spacing_focus == Some(kind);
+        div().id(id)
+            .rounded_md().px_3().py_1().text_sm().cursor_pointer()
+            .border_1().border_color(rgb(if focused { 0x4FA3E0 } else { 0x203A54 }))
+            .bg(rgb(if focused { 0x2F6FA8 } else { 0x172638 }))
+            .text_color(rgb(0xFFFFFF))
+            .hover(|style| style.bg(rgb(0x3B82C4)))
+            .child(format!("{label} {value} px"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.spacing_focus = Some(kind);
+                window.focus(&this.spacing_focus_handle, cx);
+                cx.notify();
+            }))
+    }
+
+    /// Edits the focused gap or margin with arrows (±1) and digits; Escape releases the value.
+    fn spacing_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(kind) = self.spacing_focus else { return };
+        let keystroke = &event.keystroke;
+        if keystroke.key == "escape" {
+            self.spacing_focus = None;
+            cx.notify();
+            return;
+        }
+        if keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform {
+            return;
+        }
+        let margin = kind == zone_editor::SpacingKind::Margin;
+        let current = if margin { self.settings.zone_margin } else { self.settings.zone_gap };
+        let Some(value) = zone_editor::edit_spacing(current, &keystroke.key, keystroke.key_char.as_deref()) else { return };
+        if value == current { return }
         let mut next = self.settings.clone();
-        let target = if margin { &mut next.zone_margin } else { &mut next.zone_gap };
-        *target = (*target as i32 + delta).clamp(0, 200) as u32;
+        if margin { next.zone_margin = value } else { next.zone_gap = value }
         let result = self.commit(next);
         self.set_status(result, "Spacing updated", "Could not save spacing", cx);
     }
-
     fn set_status(&mut self, result: Result<(), String>, success: &str, failure: &str, cx: &mut Context<Self>) {
         self.status = match result {
             Ok(()) => success.into(),
@@ -862,7 +885,8 @@ pub fn run(settings: Settings, config_path: String, notices: Vec<String>) {
             settings: settings.clone(), layouts: layouts.clone(), gesture: gesture.clone(),
             config_path: config_path.clone(), selected: selected.clone(), tab: LayoutTab::Default, status: "".into(),
             scroll: ScrollHandle::new(), thumb_drag: None, smooth_target: None, smooth_running: false, smooth_last_step: None,
-            editor: None, preview_rect: Rc::new(Cell::new([0.0; 4])), focus_handle: cx.focus_handle(), rename: None,
+            editor: None, preview_rect: Rc::new(Cell::new([0.0; 4])), focus_handle: cx.focus_handle(),
+            spacing_focus_handle: cx.focus_handle(), spacing_focus: None, rename: None,
             confirm_delete: false, notices: notices.clone(),
         })).detach_and_log_err(cx);
         cx.activate(true);

@@ -22,10 +22,30 @@ const MAX_NAME_CHARS: usize = 40;
 const SPACING_STEP: i32 = 1;
 const MAX_SPACING: i32 = 200;
 
-#[derive(Clone, Copy)]
-enum SpacingKind {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum SpacingKind {
     Gap,
     Margin,
+}
+
+/// Applies one key press to a gap or margin value: Up/Down step by `SPACING_STEP`, a digit
+/// appends to the value, Backspace drops its last digit. Returns `None` for any other key.
+pub(super) fn edit_spacing(value: u32, key: &str, key_char: Option<&str>) -> Option<u32> {
+    let value = value as i32;
+    let next = match key {
+        "up" => value + SPACING_STEP,
+        "down" => value - SPACING_STEP,
+        "backspace" => value / 10,
+        _ => {
+            let mut chars = key_char?.chars();
+            let digit = chars.next()?.to_digit(10)?;
+            if chars.next().is_some() {
+                return None;
+            }
+            value * 10 + digit as i32
+        }
+    };
+    Some(next.clamp(0, MAX_SPACING) as u32)
 }
 
 /// Snaps a divider position to the nearest guide when it is close enough.
@@ -70,6 +90,7 @@ pub fn open(cx: &mut App, settings: Settings, existing: Option<String>, on_save:
             id,
             name,
             name_editing: false,
+            spacing_focus: None,
             caret_on: true,
             _blink: None,
             settings,
@@ -125,6 +146,8 @@ pub struct VisualEditor {
     name: String,
     /// True while keyboard input goes to the layout name instead of the shortcuts.
     name_editing: bool,
+    /// Gap or margin value currently receiving arrow and digit keys.
+    spacing_focus: Option<SpacingKind>,
     /// Blinking caret shown after the name while it is being edited.
     caret_on: bool,
     /// Drives the caret blink; it is dropped when name editing ends.
@@ -360,6 +383,7 @@ impl VisualEditor {
 
     /// Starts editing the name and blinks the caret until editing stops.
     fn start_name_editing(&mut self, cx: &mut Context<Self>) {
+        self.spacing_focus = None;
         self.name_editing = true;
         self.caret_on = true;
         self._blink = Some(cx.spawn(async move |this, cx| {
@@ -383,14 +407,39 @@ impl VisualEditor {
         self._blink = None;
     }
 
-    /// Adjusts gap or margin by `delta` pixels, clamped to the range the config accepts.
-    fn set_spacing(&mut self, kind: SpacingKind, delta: i32, cx: &mut Context<Self>) {
-        let target = match kind {
-            SpacingKind::Gap => &mut self.gap,
-            SpacingKind::Margin => &mut self.margin,
-        };
-        *target = (*target as i32 + delta).clamp(0, MAX_SPACING) as u32;
+    /// Focuses a gap or margin value so arrows and digits edit it.
+    fn focus_spacing(&mut self, kind: SpacingKind, cx: &mut Context<Self>) {
+        self.stop_name_editing();
+        self.spacing_focus = Some(kind);
         cx.notify();
+    }
+
+    /// Edits the focused gap or margin value; Escape releases it.
+    fn spacing_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(kind) = self.spacing_focus else { return };
+        let keystroke = &event.keystroke;
+        if keystroke.key == "escape" {
+            self.spacing_focus = None;
+        } else if !(keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform) {
+            let target = match kind {
+                SpacingKind::Gap => &mut self.gap,
+                SpacingKind::Margin => &mut self.margin,
+            };
+            if let Some(value) = edit_spacing(*target, &keystroke.key, keystroke.key_char.as_deref()) {
+                *target = value;
+            }
+        }
+        cx.notify();
+    }    /// Clickable gap or margin value; it turns highlighted while arrows and digits edit it.
+    fn spacing_value(&self, id: &'static str, label: &'static str, value: u32, kind: SpacingKind, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let focused = self.spacing_focus == Some(kind);
+        div().id(id)
+            .rounded_lg().px_4().py_2().text_sm().font_weight(gpui::FontWeight::MEDIUM)
+            .cursor_pointer().border_1().border_color(rgb(if focused { 0x6BB6F0 } else { 0x3B526D }))
+            .bg(rgb(if focused { 0x2F7FD0 } else { 0x1B2B40 }))
+            .text_color(rgb(0xFFFFFF))
+            .child(format!("{label} {value} px"))
+            .on_click(cx.listener(move |this, _, _, cx| this.focus_spacing(kind, cx)))
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -479,17 +528,8 @@ impl Render for VisualEditor {
         let toolbar = div().absolute().left_0().right_0().bottom(relative(1.0 - wy - wh)).mb(px(20.0)).flex().flex_col().items_center().gap_2()
             .children(self.error.clone().map(|error| div().text_sm().text_color(rgb(0xF2A65A)).child(error)))
             .child(div().flex().flex_wrap().justify_center().items_center().gap_2()
-                .child(div().text_sm().text_color(rgb(0xC5D3E3)).child(format!("Gap {} px", self.gap)))
-                .child(button("vz-gap-less", "Gap −", false)
-                    .on_click(cx.listener(|this, _, _, cx| this.set_spacing(SpacingKind::Gap, -SPACING_STEP, cx))))
-                .child(button("vz-gap-more", "Gap +", false)
-                    .on_click(cx.listener(|this, _, _, cx| this.set_spacing(SpacingKind::Gap, SPACING_STEP, cx))))
-                .child(div().text_sm().text_color(rgb(0xC5D3E3)).child(format!("Margin {} px", self.margin)))
-                .child(button("vz-margin-less", "Margin −", false)
-                    .on_click(cx.listener(|this, _, _, cx| this.set_spacing(SpacingKind::Margin, -SPACING_STEP, cx))))
-                .child(button("vz-margin-more", "Margin +", false)
-                    .on_click(cx.listener(|this, _, _, cx| this.set_spacing(SpacingKind::Margin, SPACING_STEP, cx))))
-                .child(button("vz-split-lr", "Split left/right", false)
+                .child(self.spacing_value("vz-gap", "Gap", self.gap, SpacingKind::Gap, cx))
+                .child(self.spacing_value("vz-margin", "Margin", self.margin, SpacingKind::Margin, cx))                .child(button("vz-split-lr", "Split left/right", false)
                     .on_click(cx.listener(|this, _, _, cx| this.act(Action::Split(SplitAxis::LeftRight), cx))))
                 .child(button("vz-split-tb", "Split top/bottom", false)
                     .on_click(cx.listener(|this, _, _, cx| this.act(Action::Split(SplitAxis::TopBottom), cx))))
@@ -519,6 +559,10 @@ impl Render for VisualEditor {
             .bg(rgba(0x05080FE0))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let modifiers = event.keystroke.modifiers;
+                if this.spacing_focus.is_some() {
+                    this.spacing_key(event, cx);
+                    return;
+                }
                 if this.name_editing {
                     this.name_key(event, cx);
                     return;
@@ -535,7 +579,10 @@ impl Render for VisualEditor {
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.pointer_move(event.position, cx)))
             .on_mouse_up(GpuiMouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.pointer_up(cx)))
             .child(div().absolute().top(px(4.0)).left(px(2.0)).right(px(2.0)).bottom(px(2.0))
-                .on_mouse_down(GpuiMouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| this.pointer_down(event.position, cx)))
+                .on_mouse_down(GpuiMouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.spacing_focus = None;
+                    this.pointer_down(event.position, cx)
+                }))
                 .children(zone_views)
                 .children(guides))
             .child(header)
@@ -545,8 +592,21 @@ impl Render for VisualEditor {
 
 #[cfg(test)]
 mod tests {
-    use super::{auto_align, snap};
+    use super::{auto_align, edit_spacing, snap};
     use crate::geometry::NormalizedRect;
+
+    #[test]
+    fn edits_spacing_from_arrows_digits_and_backspace() {
+        assert_eq!(edit_spacing(10, "up", None), Some(11));
+        assert_eq!(edit_spacing(0, "down", None), Some(0));
+        assert_eq!(edit_spacing(200, "up", None), Some(200));
+        assert_eq!(edit_spacing(4, "5", Some("5")), Some(45));
+        assert_eq!(edit_spacing(45, "backspace", None), Some(4));
+        assert_eq!(edit_spacing(15, "9", Some("9")), Some(159));
+        assert_eq!(edit_spacing(150, "9", Some("9")), Some(200));
+        assert_eq!(edit_spacing(10, "a", Some("a")), None);
+        assert_eq!(edit_spacing(10, "enter", None), None);
+    }
 
     #[test]
     fn snaps_only_near_guides() {
