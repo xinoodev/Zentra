@@ -61,7 +61,7 @@ struct Rename {
 }
 
 const MAX_LAYOUT_NAME_CHARS: usize = 40;
-const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+pub(super) const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Zones being edited, plus the in-progress divider drag.
 struct Editor {

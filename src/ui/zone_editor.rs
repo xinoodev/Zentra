@@ -1,12 +1,12 @@
 //! Fullscreen visual layout editor: a transparent popup drawn over the primary monitor.
 
-use gpui::{App, Bounds, Context, FocusHandle, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, prelude::*, px, relative, rgb, rgba, size, TaskExt};
+use gpui::{App, Bounds, Context, FocusHandle, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, prelude::*, px, relative, rgb, rgba, size, TaskExt};
 use gpui::MouseButton as GpuiMouseButton;
 
 use crate::config::Settings;
 use crate::geometry::{NormalizedRect, Rect};
 use crate::platform::windows::{monitors, zone_target};
-use crate::ui::windows_ui::new_layout_id;
+use crate::ui::windows_ui::{new_layout_id, CARET_BLINK_INTERVAL};
 use crate::zones::editor::{self, SplitAxis};
 use crate::zones::layout::Layout;
 
@@ -60,6 +60,8 @@ pub fn open(cx: &mut App, settings: Settings, existing: Option<String>, on_save:
             id,
             name,
             name_editing: false,
+            caret_on: true,
+            _blink: None,
             settings,
             screen,
             zones,
@@ -112,6 +114,10 @@ pub struct VisualEditor {
     name: String,
     /// True while keyboard input goes to the layout name instead of the shortcuts.
     name_editing: bool,
+    /// Blinking caret shown after the name while it is being edited.
+    caret_on: bool,
+    /// Drives the caret blink; it is dropped when name editing ends.
+    _blink: Option<Task<()>>,
     settings: Settings,
     /// Monitor size in logical pixels.
     screen: (f32, f32),
@@ -320,7 +326,7 @@ impl VisualEditor {
     fn name_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         match keystroke.key.as_str() {
-            "enter" | "escape" => self.name_editing = false,
+            "enter" | "escape" => self.stop_name_editing(),
             "backspace" => {
                 self.name.pop();
             }
@@ -333,8 +339,34 @@ impl VisualEditor {
                 }
             }
         }
+        self.caret_on = true;
         self.error = None;
         cx.notify();
+    }
+
+    /// Starts editing the name and blinks the caret until editing stops.
+    fn start_name_editing(&mut self, cx: &mut Context<Self>) {
+        self.name_editing = true;
+        self.caret_on = true;
+        self._blink = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CARET_BLINK_INTERVAL).await;
+                let alive = this.update(cx, |this, cx| {
+                    this.caret_on = !this.caret_on;
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn stop_name_editing(&mut self) {
+        self.name_editing = false;
+        self.caret_on = true;
+        self._blink = None;
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -400,8 +432,21 @@ impl Render for VisualEditor {
             });
         }
 
+        let name_label = if self.name_editing {
+            format!("{}{}", self.name, if self.caret_on { "|" } else { "" })
+        } else {
+            self.name.clone()
+        };
         let header = div().absolute().top(px(16.0)).left(px(48.0)).flex().flex_col().gap_1()
             .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child("Visual editor"))
+            .child(div().id("vz-name").flex().gap_2().text_sm().cursor_pointer()
+                .child(div().text_color(rgb(0xC5D3E3)).child("Layout name:"))
+                .child(div().text_color(rgb(0xFFFFFF)).child(name_label))
+                .child(div().text_color(rgb(if self.name_editing { 0x6BB6F0 } else { 0x8FA3B8 }))
+                    .child(if self.name_editing { "(press Enter to finish)" } else { "(click to edit)" }))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.name_editing { this.start_name_editing(cx); }
+                })))
             .child(div().text_xs().text_color(rgb(0xC5D3E3))
             .child("Click a zone to select it · Drag a divider to move it · Ctrl+Z / Ctrl+Y undo and redo · Delete removes the zone · Esc closes"));
 
@@ -428,13 +473,6 @@ impl Render for VisualEditor {
                     .on_click(cx.listener(|this, _, _, cx| this.redo(cx))))
                 .child(button("vz-reset", "Reset", false)
                     .on_click(cx.listener(|this, _, _, cx| this.reset(cx))))
-                .child(div().id("vz-name")
-                    .rounded_lg().px_4().py_2().text_sm().cursor_pointer().border_1()
-                    .border_color(rgb(if self.name_editing { 0x6BB6F0 } else { 0x3B526D }))
-                    .bg(rgb(0x1B2B40)).text_color(rgb(0xFFFFFF))
-                    .hover(|style| style.bg(rgb(0x2A4060)))
-                    .child(format!("Name: {}{}", self.name, if self.name_editing { "|" } else { "" }))
-                    .on_click(cx.listener(|this, _, _, cx| { this.name_editing = true; cx.notify(); })))
                 .child(button("vz-save", "Save layout", true)
                     .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))))
                 .child(button("vz-cancel", "Cancel", false)
